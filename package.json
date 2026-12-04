@@ -1,0 +1,19 @@
+{
+  "name": "abdds-s3",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Minimal single-PUT S3 gateway for Alibaba Cloud ESA edge functions, backed by Baidu Pan",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test",
+    "build": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "@smithy/protocol-http": "^5.6.2",
+    "@smithy/signature-v4": "^5.7.5",
+    "esbuild": "^0.28.2"
+  }
+}

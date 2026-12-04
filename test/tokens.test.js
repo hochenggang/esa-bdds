@@ -116,3 +116,45 @@ test('accessDenied 带状态码', () => {
   assert.equal(errors.accessDenied().status, 403);
   assert.equal(baseConfig().region, 'esa');
 });
+
+test('刚写入的 key 报 namespace 不存在 → 重试后读到', async () => {
+  const { config } = setup();
+  seedToken(30 * 24 * 3600, { access_token: 'at-fresh' });
+
+  let calls = 0;
+  const flaky = {
+    async get() {
+      calls += 1;
+      if (calls === 1) {
+        throw Object.assign(new Error('caught an error during running `EdgeKV.get`'), {
+          cause: new Error('namespace is not exists'),
+        });
+      }
+      return JSON.stringify({ access_token: 'at-fresh', expires_at: 9999999999 });
+    },
+    async put() {},
+    async delete() {},
+  };
+
+  const token = await new TokenStore({ kv: flaky, config }).read();
+  assert.equal(token.access_token, 'at-fresh');
+  assert.equal(calls, 2);
+});
+
+test('KV 持续不可读 → 503 + Retry-After，而不是 500', async () => {
+  const { config } = setup();
+  const broken = {
+    async get() {
+      throw new Error('caught an error during running `EdgeKV.get`', {
+        cause: new Error('namespace is not exists'),
+      });
+    },
+    async put() {},
+    async delete() {},
+  };
+
+  await assert.rejects(
+    () => new TokenStore({ kv: broken, config }).ensure(),
+    (error) => error.status === 503 && error.details.RetryAfter > 0,
+  );
+});

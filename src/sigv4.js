@@ -133,6 +133,7 @@ export async function verifyRequest(request, config, options = {}) {
   let credential;
   let amzDate;
   let payloadHash;
+  let hasPayloadHashFromRequest = true;
   let expires = 0;
 
   if (isPresigned) {
@@ -145,10 +146,10 @@ export async function verifyRequest(request, config, options = {}) {
     signedHeaders = param(url.searchParams, 'X-Amz-SignedHeaders');
     signature = param(url.searchParams, 'X-Amz-Signature');
     // 预签名默认按 UNSIGNED-PAYLOAD 处理；若客户端显式签了内容哈希（会被 hoist 到 query），就尊重它。
-    payloadHash =
-      param(url.searchParams, 'X-Amz-Content-Sha256') ??
-      request.headers.get('x-amz-content-sha256') ??
-      'UNSIGNED-PAYLOAD';
+    const explicitHash =
+      param(url.searchParams, 'X-Amz-Content-Sha256') ?? request.headers.get('x-amz-content-sha256');
+    hasPayloadHashFromRequest = Boolean(explicitHash);
+    payloadHash = explicitHash ?? 'UNSIGNED-PAYLOAD';
     expires = Number.parseInt(param(url.searchParams, 'X-Amz-Expires') ?? '0', 10);
     if (!signedHeaders || !signature) {
       throw errors.authorizationHeaderMalformed('Presigned URL is missing X-Amz-SignedHeaders or X-Amz-Signature.');
@@ -185,30 +186,47 @@ export async function verifyRequest(request, config, options = {}) {
     throw errors.requestExpired();
   }
 
-  const canonicalRequest = [
-    request.method,
-    rawPath(request.url),
-    canonicalQuery(url, isPresigned),
-    canonicalHeaders(request, signedHeaders, url, rawBody),
-    signedHeaders,
-    payloadHash,
-  ].join('\n');
-
-  const stringToSign = [
-    ALGORITHM,
-    amzDate,
-    `${scope.date}/${scope.region}/${SERVICE}/${TERMINATOR}`,
-    await sha256Hex(canonicalRequest),
-  ].join('\n');
+  const canonicalRequest = (hash) =>
+    [
+      request.method,
+      rawPath(request.url),
+      canonicalQuery(url, isPresigned),
+      canonicalHeaders(request, signedHeaders, url, rawBody),
+      signedHeaders,
+      hash,
+    ].join('\n');
 
   const key = await signingKey(config.secretAccessKey, scope.date, scope.region);
-  const expected = hex(await hmacSha256(key, stringToSign));
+  const secret = `${scope.date}/${scope.region}/${SERVICE}/${TERMINATOR}`;
 
-  if (!timingSafeEqual(expected, signature.toLowerCase())) {
-    throw errors.signatureMismatch();
+  const sign = async (hash) => {
+    const stringToSign = [
+      ALGORITHM,
+      amzDate,
+      secret,
+      await sha256Hex(canonicalRequest(hash)),
+    ].join('\n');
+    return hex(await hmacSha256(key, stringToSign));
+  };
+
+  /**
+   * 预签名没有显式 `X-Amz-Content-Sha256` 时，不同客户端签的内容哈希不一样：
+   *   - 多数 S3 SDK 用 `UNSIGNED-PAYLOAD`；
+   *   - `@smithy/signature-v4` 的 presign 用**空 body 的真实 sha256**。
+   * 两种都接受，只在第一种不匹配时多算一次。
+   */
+  const candidates = [payloadHash];
+  if (isPresigned && !hasPayloadHashFromRequest) {
+    const emptyHash = await sha256Hex(rawBody);
+    if (emptyHash !== payloadHash) candidates.push(emptyHash);
   }
 
-  return { accessKeyId: scope.accessKeyId, presigned: isPresigned, payloadHash };
+  for (const hash of candidates) {
+    if (timingSafeEqual(await sign(hash), signature.toLowerCase())) {
+      return { accessKeyId: scope.accessKeyId, presigned: isPresigned, payloadHash: hash };
+    }
+  }
+  throw errors.signatureMismatch();
 }
 
 /** 请求体与 x-amz-content-sha256 的一致性校验（chunked 与非签名载荷跳过）。 */

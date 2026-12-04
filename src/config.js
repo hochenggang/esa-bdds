@@ -11,13 +11,15 @@ const DEFAULTS = {
   kvNamespace: 'abdds_kv',
   tokenKey: 'abdds-token',
   refreshAheadSeconds: 600,
-  /** 单步上传要整包读进内存，还要一次 MD5，默认只放行 8 MB。 */
-  maxUploadBytes: 8 * 1024 * 1024,
+  /** 单步上传要整包读进内存，还要算一次 MD5；16 MB 给 CPU 与内存留了余量。 */
+  maxUploadBytes: 16 * 1024 * 1024,
   subrequestBudget: 4,
-  downloadMode: 'redirect',
+  downloadMode: 'auto',
   /** 百度支持 redirect_uri=oob：授权页直接显示 code，人工复制回来。 */
   redirectUri: 'oob',
   presignMaxExpires: 604800,
+  /** 自检/探测页默认关闭：它们能读元信息、甚至直接把文件下载下来。 */
+  debugMode: false,
 };
 
 const ALIASES = {
@@ -36,6 +38,7 @@ const ALIASES = {
   downloadMode: ['DOWNLOAD_MODE'],
   subrequestBudget: ['SUBREQUEST_BUDGET'],
   buckets: ['BUCKETS'],
+  debugMode: ['DEBUG_MODE', 'DEBUG'],
   quiet: ['QUIET'],
 };
 
@@ -52,6 +55,12 @@ function pick(env, key, fallback) {
 function toInt(value, fallback) {
   const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+/** 认 1/true/on/yes/enabled，其余一律当关闭 —— 安全开关宁可少开。 */
+function toBool(value, fallback = false) {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback;
+  return /^(1|true|on|yes|enabled)$/i.test(String(value).trim());
 }
 
 export function loadConfig(env = {}) {
@@ -84,6 +93,7 @@ export function loadConfig(env = {}) {
     uploadHost: pick(env, 'uploadHost', ''),
     downloadMode: pick(env, 'downloadMode', DEFAULTS.downloadMode),
     presignMaxExpires: DEFAULTS.presignMaxExpires,
+    debugMode: toBool(pick(env, 'debugMode', ''), DEFAULTS.debugMode),
     quiet: pick(env, 'quiet', '') === '1',
   };
 }

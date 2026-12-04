@@ -3,7 +3,8 @@ import { test } from 'node:test';
 
 import { S3Error } from '../src/errors.js';
 import { verifyPayloadHash, verifyRequest } from '../src/sigv4.js';
-import { baseConfig, signRequest } from './helpers.js';
+import { ACCESS_KEY, SECRET_KEY, baseConfig, baseEnv, signRequest } from './helpers.js';
+import { loadConfig } from '../src/config.js';
 
 test('header 签名：GET 带 query 与中文 key', async () => {
   const request = await signRequest({
@@ -90,4 +91,53 @@ test('presigned 过期 → RequestExpired', async () => {
     () => verifyRequest(request, baseConfig(), { now: Date.now() + 120 * 1000 }),
     (error) => error.code === 'RequestExpired',
   );
+});
+
+test('presigned URL 用空 body 真实 sha256 签名（@smithy 风格）也能通过', async () => {
+  // 有些客户端预签名时不用 UNSIGNED-PAYLOAD，而是把空 body 的 sha256 签进去。
+  const config = loadConfig(baseEnv());
+  const { SignatureV4 } = await import('@smithy/signature-v4');
+  const { HttpRequest } = await import('@smithy/protocol-http');
+  const { createHash, createHmac } = await import('node:crypto');
+
+  class NodeSha256 {
+    constructor(secret) {
+      this.secret = secret ? Buffer.from(secret) : null;
+      this.hash = this.secret ? null : createHash('sha256');
+      this.chunks = [];
+    }
+    update(data) {
+      if (this.secret) this.chunks.push(Buffer.from(data));
+      else this.hash.update(Buffer.from(data));
+    }
+    async digest() {
+      if (this.secret) {
+        return new Uint8Array(createHmac('sha256', this.secret).update(Buffer.concat(this.chunks)).digest());
+      }
+      return new Uint8Array(this.hash.digest());
+    }
+  }
+
+  const signer = new SignatureV4({
+    service: 's3',
+    region: 'esa',
+    credentials: { accessKeyId: ACCESS_KEY, secretAccessKey: SECRET_KEY },
+    sha256: NodeSha256,
+    uriEscapePath: false,
+  });
+
+  const signed = await signer.presign(
+    new HttpRequest({
+      protocol: 'https:',
+      hostname: 'gw.example.com',
+      method: 'GET',
+      path: '/backup/nginx.conf',
+      headers: { host: 'gw.example.com' },
+    }),
+    { expiresIn: 300 },
+  );
+
+  const url = `https://gw.example.com/backup/nginx.conf?${new URLSearchParams(signed.query)}`;
+  const auth = await verifyRequest(new Request(url), config);
+  assert.equal(auth.presigned, true);
 });

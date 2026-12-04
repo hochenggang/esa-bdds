@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const outfile = resolve(root, 'dist/index.js');
+const builtAt = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, '');
 
 await mkdir(dirname(outfile), { recursive: true });
 
@@ -21,8 +22,10 @@ await build({
   target: 'es2022',
   legalComments: 'none',
   minify: true,
+  // 打进去一个构建时间戳，/-/debug 里能看到，用来确认线上跑的是哪一版
+  define: { __BUILD__: JSON.stringify(builtAt) },
   banner: {
-    js: '/* abdds-s3 — minimal S3 gateway for Alibaba Cloud ESA edge functions */',
+    js: `/* abdds-s3 — minimal S3 gateway for Alibaba Cloud ESA edge functions (build ${builtAt}) */`,
   },
 });
 

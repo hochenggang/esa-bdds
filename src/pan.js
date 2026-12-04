@@ -12,8 +12,14 @@ const UA = 'pan.baidu.com';
 const PART_SIZE = 4 * 1024 * 1024;
 const AUTH_ERRORS = new Set([111, -6, 31045, 20017]);
 const ALREADY_EXISTS = new Set([-8, 31061]);
+/** doc.md：`-3` / `-9` / `31066` / `31190` 表示"文件不存在"；裸 404 也是。 */
+const NOT_FOUND = new Set([-3, -9, 31066, 31190, 404]);
 
 export const UPLOAD_CHUNK_SIZE = PART_SIZE;
+
+export function isNotFoundCode(code) {
+  return NOT_FOUND.has(code);
+}
 
 export class PanError extends Error {
   constructor(code, message, body) {
@@ -62,24 +68,34 @@ export class PanClient {
     }
   }
 
-  async meta({ path, withDlink = false }) {
+  async meta({ path, withDlink = false, withBlocks = false }) {
+    const extra = {
+      dlink: withDlink ? 1 : 0,
+      // dlink / thumbs / block_list 只在 web=1 时返回；blocks=1 才带 block_list
+      web: withDlink || withBlocks ? 1 : 0,
+      blocks: withBlocks ? 1 : 0,
+    };
     try {
-      const data = await this.#call((token) =>
-        this.#json(`${PAN_HOST}/rest/2.0/xpan/file`, {
-          method: 'meta',
-          access_token: token,
-          path,
-          dlink: withDlink ? 1 : 0,
-          web: 0,
-        }),
-      );
-      const item = data.list?.[0] ?? data.info ?? null;
-      return item;
+      return await this.metaRaw({ path, extra });
     } catch (error) {
-      // -9 / 31190 / 31066 都是"不存在"，S3 层要当作 404 而不是 500。
-      if (error instanceof PanError && [-9, 31190, 31066, -7].includes(error.code)) return null;
+      // 不存在 → 让 S3 层给 404，而不是 500。权限类（-7）继续抛。
+      if (error instanceof PanError && NOT_FOUND.has(error.code)) return null;
       throw error;
     }
+  }
+
+  /** 原样调 `method=meta`，参数由调用方给（自检页要用它试各种组合）。 */
+  async metaRaw({ path, extra = {} }) {
+    const data = await this.#call((token) =>
+      this.#json(`${PAN_HOST}/rest/2.0/xpan/file`, {
+        method: 'meta',
+        access_token: token,
+        path,
+        ...extra,
+      }),
+    );
+    const item = data.list?.[0] ?? data.info ?? null;
+    return item;
   }
 
   async list({ dir, start = 0, limit = 1000 }) {
@@ -217,15 +233,21 @@ export class PanClient {
     });
 
     const text = await response.text();
-    let data;
-    try {
-      data = JSON.parse(text);
-    } catch {
-      throw errors.internal(`Baidu Pan returned a non-JSON response (HTTP ${response.status}).`);
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
     }
 
+    // 百度对不存在路径有时不给 JSON，直接回 HTTP 404 —— 交给调用方按"不存在"处理。
     if (!response.ok) {
-      throw errors.internal(`Baidu Pan returned HTTP ${response.status}.`);
+      throw new PanError(response.status, `Baidu Pan returned HTTP ${response.status}.`, data);
+    }
+    if (!data || typeof data !== 'object') {
+      throw errors.internal(`Baidu Pan returned a non-JSON response (HTTP ${response.status}).`);
     }
     return data;
   }

@@ -14,9 +14,9 @@ function setup({ authorized = true } = {}) {
   return pan;
 }
 
-async function call(pan, options) {
+async function call(pan, options, env = baseEnv()) {
   const request = await signRequest(options);
-  return handleRequest(request, baseEnv());
+  return handleRequest(request, env);
 }
 
 test('GET / 列出桶', async () => {
@@ -61,7 +61,7 @@ test('GET 对象返回 302 到带 token 的 dlink', async () => {
   const pan = setup();
   await call(pan, { method: 'PUT', path: '/backup/etc/nginx.conf', body: new TextEncoder().encode('x') });
 
-  const response = await call(pan, { method: 'GET', path: '/backup/etc/nginx.conf' });
+  const response = await call(pan, { method: 'GET', path: '/backup/etc/nginx.conf' }, baseEnv({ DOWNLOAD_MODE: 'redirect' }));
   assert.equal(response.status, 302);
   const location = response.headers.get('location');
   assert.match(location, /^https:\/\/d\.pcs\.baidu\.com\/file\/fake1\?/);
@@ -195,7 +195,7 @@ test('预签名 URL 可以下载', async () => {
   await call(pan, { method: 'PUT', path: '/backup/a.txt', body: new TextEncoder().encode('a') });
 
   const request = await signRequest({ method: 'GET', path: '/backup/a.txt', presign: true, expiresIn: 300 });
-  const response = await handleRequest(request, baseEnv());
+  const response = await handleRequest(request, baseEnv({ DOWNLOAD_MODE: 'redirect' }));
   assert.equal(response.status, 302);
 });
 
@@ -207,4 +207,64 @@ test('超大请求体直接 413，不进入上游', async () => {
   assert.equal(response.status, 400);
   assert.match(await response.text(), /EntityTooLarge/);
   assert.equal(pan.state.files.size, 0);
+});
+
+test('auto 模式：优先流式中转，直接返回文件内容', async () => {
+  const pan = setup();
+  await call(pan, { method: 'PUT', path: '/backup/a.txt', body: new TextEncoder().encode('hi') });
+
+  globalThis.fetch = async (url, init) =>
+    String(url).startsWith('https://d.pcs.baidu.com/')
+      ? new Response('hi', {
+          status: 200,
+          headers: { 'content-type': 'text/plain', 'content-length': '2' },
+        })
+      : pan.fetch(url, init);
+
+  const response = await call(pan, { method: 'GET', path: '/backup/a.txt' });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'hi');
+  assert.equal(response.headers.get('content-length'), '2');
+});
+
+test('auto 模式：中转被防盗链拒绝时退回 302', async () => {
+  const pan = setup();
+  await call(pan, { method: 'PUT', path: '/backup/a.txt', body: new TextEncoder().encode('hi') });
+
+  globalThis.fetch = async (url, init) =>
+    String(url).startsWith('https://d.pcs.baidu.com/')
+      ? new Response('forbidden', { status: 403 })
+      : pan.fetch(url, init);
+
+  const response = await call(pan, { method: 'GET', path: '/backup/a.txt' });
+  assert.equal(response.status, 302);
+  assert.match(response.headers.get('location'), /^https:\/\/d\.pcs\.baidu\.com\//);
+});
+
+test('auto 模式：上游 302 会带 UA 跟一跳', async () => {
+  const pan = setup();
+  await call(pan, { method: 'PUT', path: '/backup/a.txt', body: new TextEncoder().encode('hi') });
+
+  const seen = [];
+  globalThis.fetch = async (url, init) => {
+    const target = String(url);
+    if (target.startsWith('https://d.pcs.baidu.com/')) {
+      seen.push({ url: target, ua: init?.headers?.['user-agent'] });
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'https://file.example.com/real?a=1' },
+      });
+    }
+    if (target.startsWith('https://file.example.com/')) {
+      seen.push({ url: target, ua: init?.headers?.['user-agent'] });
+      return new Response('hi', { status: 200 });
+    }
+    return pan.fetch(url, init);
+  };
+
+  const response = await call(pan, { method: 'GET', path: '/backup/a.txt' });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'hi');
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].ua, 'pan.baidu.com');
 });

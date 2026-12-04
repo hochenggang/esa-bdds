@@ -9,9 +9,63 @@
 import { errors } from './errors.js';
 import { md5Hex, chunkMd5s } from './md5.js';
 import { baseName, joinPath, parentPath } from './paths.js';
-import { PanError, UPLOAD_CHUNK_SIZE } from './pan.js';
+import { isNotFoundCode, PanError, UPLOAD_CHUNK_SIZE } from './pan.js';
 
 const MAX_KNOWN_DIRS = 500;
+const DOWNLOAD_ENDPOINT = 'https://pan.baidu.com/rest/2.0/xpan/file';
+const APP_ID = '250528';
+
+/**
+ * 百度 `md5` 字段是云端哈希（不是内容 MD5），但 `block_list[0]` 是真实 MD5。
+ * 有就用真实的，没有退回云端哈希 —— 至少保证同一个文件每次返回一致。
+ */
+function realMd5(item) {
+  const first = Array.isArray(item?.block_list) ? item.block_list[0] : null;
+  return typeof first === 'string' && /^[0-9a-f]{32}$/i.test(first) ? first.toLowerCase() : null;
+}
+
+function etagOf(item) {
+  return realMd5(item) ?? String(item?.md5 ?? '');
+}
+
+/**
+ * 一个对象可能的下载地址，按优先级排列；第一个就是 read() 用的。
+ *
+ * 只有两条路：
+ * - `dlink`：网盘直链，自带签名，但**要拼 access_token**，且强校验 UA；
+ * - xpan 源接口 `file?method=download`：带 token 请求，正常会 302 到真正的文件地址。
+ *
+ * `s3_handle` 不参与：它指向 bcs 内网域名，边缘侧连不通，只会拖到超时。
+ */
+export function downloadVariants(item, token) {
+  const variants = [];
+  if (item.dlink) {
+    const separator = item.dlink.includes('?') ? '&' : '?';
+    variants.push({
+      via: 'dlink',
+      url: `${item.dlink}${separator}access_token=${encodeURIComponent(token)}`,
+    });
+  }
+  variants.push({ via: 'xpan', url: xpanDownloadUrl(item, token) });
+  return variants;
+}
+
+function xpanDownloadUrl(item, token) {
+  const query = new URLSearchParams({
+    method: 'download',
+    access_token: token,
+    app_id: APP_ID,
+    user_id: String(item.user_id ?? ''),
+    path: String(item.path ?? ''),
+    check_blue: '1',
+    esl: '1',
+  });
+  return `${DOWNLOAD_ENDPOINT}?${query}`;
+}
+
+export function downloadUrlOf(item, token) {
+  return downloadVariants(item, token)[0];
+}
 
 /** isolate 级缓存：省掉每个 PUT 都去建目录的子请求。 */
 const knownDirs = new Set();
@@ -63,9 +117,13 @@ export function createBackend({ config, client, tokens }) {
   }
 
   return {
+    /**
+     * 桶是虚拟的，只要在 BUCKETS 里就算存在 —— 不去网盘探目录。
+     * 少一个子请求，也不会出现"目录还没被上传创建 → 404/500"的错觉。
+     */
     async statBucket(bucket) {
       assertBucket(bucket);
-      return (await client.meta({ path: bucketPath(bucket) })) !== null;
+      return true;
     },
 
     async createBucket(bucket) {
@@ -79,25 +137,27 @@ export function createBackend({ config, client, tokens }) {
     },
 
     async stat(bucket, key) {
-      const item = await client.meta({ path: objectPath(bucket, key) });
+      const item = await client.meta({ path: objectPath(bucket, key), withBlocks: true });
       if (!item || item.isdir) return null;
       return {
         size: Number(item.size) || 0,
-        etag: String(item.md5 || ''),
+        etag: etagOf(item),
         mtime: secondsToMillis(item.server_mtime ?? item.mtime),
       };
     },
 
-    /** 返回带 access_token 的直链，交给 302。 */
+    /**
+     * 返回下载地址，交给 302。
+     * 优先级：dlink（要拼 access_token）→ s3_handle（自带签名，App 目录常见）→ xpan 源接口。
+     */
     async read(bucket, key) {
-      const item = await client.meta({ path: objectPath(bucket, key), withDlink: true });
-      if (!item || item.isdir || !item.dlink) return null;
+      const item = await client.meta({ path: objectPath(bucket, key), withDlink: true, withBlocks: true });
+      if (!item || item.isdir) return null;
       const token = (await tokens.ensure()).access_token;
-      const separator = item.dlink.includes('?') ? '&' : '?';
       return {
-        url: `${item.dlink}${separator}access_token=${encodeURIComponent(token)}`,
+        ...downloadUrlOf(item, token),
         size: Number(item.size) || 0,
-        etag: String(item.md5 || ''),
+        etag: etagOf(item),
         mtime: secondsToMillis(item.server_mtime ?? item.mtime),
       };
     },
@@ -106,6 +166,7 @@ export function createBackend({ config, client, tokens }) {
       const path = objectPath(bucket, key);
       await ensureParents(bucket, key);
 
+      // 本地算的就是内容真实 MD5，比百度返回的"云端哈希"更适合当 ETag。
       const etag = md5Hex(bytes);
       try {
         // 单步上传：precreate 只用来拿 uploadid，真正落盘靠一次 multipart POST。
@@ -117,10 +178,10 @@ export function createBackend({ config, client, tokens }) {
         });
         const host = config.uploadHost || (await client.locateUpload({ path, uploadid: precreate.uploadid }));
         const result = await client.uploadFile({ host, path, bytes, filename: baseName(key) });
-        return { etag: String(result.md5 || etag), size: Number(result.size) || bytes.length };
+        return { etag, size: Number(result.size) || bytes.length };
       } catch (error) {
         // 父目录不存在：预上传会先失败。清掉目录缓存，让客户端重试时重建（下一次热路径只剩 3 个子请求）。
-        if (error instanceof PanError && [-9, 31066].includes(error.code)) {
+        if (error instanceof PanError && isNotFoundCode(error.code)) {
           forgetDirs(`${bucketPath(bucket)}/`);
           await ensureParents(bucket, key);
           throw errors.slowDown('Parent folder was just created. Retry this upload.');
@@ -137,7 +198,7 @@ export function createBackend({ config, client, tokens }) {
       return keys.map((key, index) => {
         const result = info[index];
         if (!result || typeof result.errno !== 'number' || result.errno === 0) return { key, ok: true };
-        if ([-9, 31066, 31190].includes(result.errno)) return { key, ok: true }; // 不存在也算删成功
+        if (isNotFoundCode(result.errno)) return { key, ok: true }; // 不存在也算删成功
         return { key, ok: false, code: 'InternalError', message: String(result.errmsg ?? `errno ${result.errno}`) };
       });
     },
@@ -236,7 +297,7 @@ function toObject(key, item) {
   return {
     key,
     size: Number(item.size) || 0,
-    etag: String(item.md5 || ''),
+    etag: etagOf(item),
     lastModified: secondsToMillis(item.server_mtime ?? item.mtime),
   };
 }

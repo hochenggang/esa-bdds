@@ -90,6 +90,10 @@ export const errors = {
   slowDown: (message = 'Too many upstream calls in one request. Retry this request; completed steps are kept.') =>
     new S3Error('SlowDown', message, 503),
 
+  /** 存储层暂时读不到（EdgeKV 最终一致，刚写的 key 还没同步过来）。带 Retry-After，S3 客户端会自动重试。 */
+  unavailable: (message = 'Storage backend is not ready yet. Retry in a moment.', retryAfter = 3) =>
+    new S3Error('ServiceUnavailable', message, 503, { RetryAfter: retryAfter }),
+
   internal: (message = 'We encountered an internal error. Please try again.') =>
     new S3Error('InternalError', message, 500),
 };
@@ -98,4 +102,18 @@ export const errors = {
 export function toS3Error(error) {
   if (error instanceof S3Error) return error;
   return errors.internal();
+}
+
+/**
+ * 平台错误常常把真正原因藏在 `cause` 里（EdgeKV 就是这样）。
+ * 这里把 cause 链拼出来，方便在浏览器/日志里一眼看到。
+ */
+export function describeError(error) {
+  const parts = [];
+  let current = error;
+  for (let depth = 0; depth < 4 && current; depth += 1) {
+    parts.push(String(current?.message ?? current));
+    current = current?.cause;
+  }
+  return parts.join(' <- ').slice(0, 400);
 }

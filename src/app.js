@@ -43,7 +43,7 @@ export function createRuntime(config) {
   const budget = createBudget(config.subrequestBudget);
   const client = new PanClient({ tokens, config, budget });
   const backend = createBackend({ config, client, tokens });
-  return { config, tokens, backend, client, budget };
+  return { config, kv, tokens, backend, client, budget };
 }
 
 function plain(message, status) {

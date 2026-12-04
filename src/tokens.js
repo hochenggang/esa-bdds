@@ -9,11 +9,28 @@
  * 因此策略是"只在临近过期时刷新 + 刷新失败就重读 KV 判断是不是别人刚轮换过"。
  */
 
-import { errors } from './errors.js';
+import { describeError, errors } from './errors.js';
 import { sleep } from './util.js';
 
 const TOKEN_ENDPOINT = 'https://openapi.baidu.com/oauth/2.0/token';
 const DEFAULT_EXPIRES_IN = 30 * 24 * 3600;
+const KV_READ_DELAYS = [0, 80, 250];
+
+/**
+ * EdgeKV 最终一致：刚 put 进去的 key，立刻 get 会报
+ * `namespace is not exists`（写入还在传播）。这类错误等一会儿就好了，
+ * 属于"暂时"，不该当成 500 永久故障，也不该让客户端以为没授权。
+ */
+const TRANSIENT_KV_ERROR = /not exist|timeout|timed out|try again|unavailable|busy|internal/i;
+
+export function isTransientKvError(error) {
+  return TRANSIENT_KV_ERROR.test(describeError(error));
+}
+
+function normalizeToken(value) {
+  if (!value || typeof value !== 'object' || !value.access_token) return null;
+  return value;
+}
 
 export class TokenStore {
   #kv;
@@ -31,20 +48,61 @@ export class TokenStore {
 
   /** KV 里没有 token 就返回 null；读取失败向上抛，别伪装成"未授权"。 */
   async read() {
-    const value = await this.#kv.get(this.#config.tokenKey, { type: 'json' });
-    if (!value || typeof value !== 'object' || !value.access_token) return null;
-    return value;
+    const raw = await this.#kvGet(this.#config.tokenKey);
+    if (raw === undefined || raw === null || raw === '') return null;
+    if (typeof raw === 'object') return normalizeToken(raw);
+
+    try {
+      return normalizeToken(JSON.parse(raw));
+    } catch {
+      throw errors.internal(
+        `EdgeKV key '${this.#config.tokenKey}' is not valid JSON. Delete it in the console and re-authorize.`,
+      );
+    }
   }
 
   async write(token) {
-    await this.#kv.put(this.#config.tokenKey, JSON.stringify(token));
+    const payload = JSON.stringify(token);
+    try {
+      await this.#kv.put(this.#config.tokenKey, payload);
+    } catch (error) {
+      throw errors.internal(`EdgeKV put failed: ${describeError(error)}`);
+    }
     this.#cache = token;
     return token;
   }
 
   async clear() {
     this.#cache = null;
-    await this.#kv.delete(this.#config.tokenKey);
+    try {
+      await this.#kv.delete(this.#config.tokenKey);
+    } catch (error) {
+      throw errors.internal(`EdgeKV delete failed: ${describeError(error)}`);
+    }
+  }
+
+  /**
+   * 默认读文本再自己解析：EdgeKV 的 `type: "json"` 在部分运行时不可用，
+   * 而这里的数据本来就是我们自己写进去的 JSON 字符串。
+   *
+   * 读失败最多试 3 次（0/80/250ms）。刚写入的 key 会短暂报 namespace 不存在，
+   * 重试基本都能过；真过不去时给 503 + Retry-After，让 S3 客户端自己再来。
+   */
+  async #kvGet(key) {
+    let lastError;
+    for (const delay of KV_READ_DELAYS) {
+      if (delay) await sleep(delay);
+      try {
+        return await this.#kv.get(key, { type: 'text' });
+      } catch (error) {
+        lastError = error;
+        if (!isTransientKvError(error)) break;
+      }
+    }
+
+    const detail = `EdgeKV get failed (namespace='${this.#config.kvNamespace}'): ${describeError(lastError)}`;
+    if (isTransientKvError(lastError)) throw errors.unavailable(detail);
+    throw errors.internal(detail);
   }
 
   async status() {

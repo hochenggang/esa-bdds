@@ -22,6 +22,9 @@ import {
   xmlResponse,
 } from './s3xml.js';
 
+/** 下载最多跟两跳 302，再多就把子请求配额吃光了。 */
+const MAX_DOWNLOAD_HOPS = 2;
+
 const BUCKET_QUERY = new Set([
   'list-type',
   'prefix',
@@ -131,10 +134,15 @@ async function handleObject(request, url, bucket, key, ctx, requestId) {
       }
       const item = await ctx.backend.read(bucket, key);
       if (!item) throw errors.noSuchKey(key);
-      if (ctx.config.downloadMode !== 'proxy') {
-        return redirectOrHead('GET', item, requestId);
+      switch (ctx.config.downloadMode) {
+        case 'redirect':
+          return redirectOrHead('GET', item, requestId);
+        case 'proxy':
+          return await proxyDownload(request, item, requestId);
+        default:
+          // auto：先流式中转，被防盗链/网络挡住再退回 302
+          return await autoDownload(request, item, requestId);
       }
-      return await proxyDownload(request, item, requestId);
     }
     case 'PUT': {
       const body = await readAndVerify(request, ctx);
@@ -238,28 +246,54 @@ function redirectOrHead(method, item, requestId) {
   return new Response(null, { status: 302, headers: { ...headers, location: item.url } });
 }
 
-/** 兜底：dlink 可能因为 UA 防盗链拒绝边缘节点，直接把字节流转回来。 */
-async function proxyDownload(request, item, requestId) {
-  const headers = {};
-  const range = request.headers.get('range');
-  if (range) headers.range = range;
+/**
+ * 先试着把字节流直接转回来；只有失败（防盗链拦 UA、上游报错）才退回 302。
+ * 这样小文件走中转体验最好，大文件拦不住时客户端自己去拉。
+ */
+async function autoDownload(request, item, requestId) {
+  try {
+    return await proxyDownload(request, item, requestId);
+  } catch {
+    return redirectOrHead('GET', item, requestId);
+  }
+}
 
-  const upstream = await fetch(item.url, { headers: { ...headers, 'user-agent': 'pan.baidu.com' } });
-  if (!upstream.ok && upstream.status !== 206) {
-    throw errors.internal(`dlink returned HTTP ${upstream.status}.`);
+async function proxyDownload(request, item, requestId) {
+  const upstream = await fetchUpstream(item.url, request.headers.get('range') ?? '');
+  if (upstream.status !== 200 && upstream.status !== 206) {
+    throw errors.internal(`Upstream returned HTTP ${upstream.status}.`);
   }
 
-  return new Response(upstream.body, {
-    status: upstream.status,
-    headers: {
-      'content-type': upstream.headers.get('content-type') ?? 'application/octet-stream',
-      'content-length': upstream.headers.get('content-length') ?? String(item.size),
-      'content-range': upstream.headers.get('content-range') ?? '',
-      'accept-ranges': 'bytes',
-      'x-amz-request-id': requestId,
-      etag: item.etag ? `"${item.etag}"` : undefined,
-    },
-  });
+  const headers = {
+    'content-type': upstream.headers.get('content-type') ?? 'application/octet-stream',
+    'accept-ranges': 'bytes',
+    'cache-control': 'no-store',
+    'x-amz-request-id': requestId,
+    etag: item.etag ? `"${item.etag}"` : undefined,
+  };
+  const length = upstream.headers.get('content-length');
+  if (length) headers['content-length'] = length;
+  const contentRange = upstream.headers.get('content-range');
+  if (contentRange) headers['content-range'] = contentRange;
+
+  return new Response(upstream.body, { status: upstream.status, headers });
+}
+
+/**
+ * 手动跟 302：`fetch` 自动跟随会把自定义请求头带丢，dlink 就会因为
+ * 没有 `User-Agent: pan.baidu.com` 命中防盗链。最多跟两跳，别把子请求耗光。
+ */
+async function fetchUpstream(url, range) {
+  let target = url;
+  for (let hop = 0; hop <= MAX_DOWNLOAD_HOPS; hop += 1) {
+    const headers = { 'user-agent': 'pan.baidu.com' };
+    if (range) headers.range = range;
+    const response = await fetch(target, { headers, redirect: 'manual' });
+    const location = response.headers.get('location');
+    if (response.status < 300 || response.status >= 400 || !location) return response;
+    target = new URL(location, target).toString();
+  }
+  throw errors.internal('Too many upstream redirects.');
 }
 
 function assertOnly(params, allowed) {
@@ -311,7 +345,7 @@ function mapError(error) {
       return new S3Error('InsufficientStorage', 'Baidu Pan quota is full.', 507);
     }
     if ([31024].includes(error.code)) return errors.accessDenied('No upload permission for this folder.');
-    return errors.internal(`Baidu Pan error ${error.code}.`);
+    return errors.internal(`Baidu Pan error ${error.code}: ${String(error.message).slice(0, 160)}`);
   }
   return toS3Error(error);
 }

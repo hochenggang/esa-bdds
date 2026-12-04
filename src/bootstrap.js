@@ -362,7 +362,7 @@ async function downloadProbe(url, ctx) {
   if (!key) return json({ error: '需要 key', example: '/-/debug/download?key=probe/a.txt&via=xpan' }, 400);
 
   const path = `${ctx.config.appRoot}/${bucket}/${key}`;
-  const item = await ctx.client.meta({ path, withDlink: true, withBlocks: true });
+  const item = await ctx.client.meta({ path, withDlink: true });
   if (!item || item.isdir) return json({ error: '不存在', path }, 404);
 
   const token = (await ctx.tokens.ensure()).access_token;

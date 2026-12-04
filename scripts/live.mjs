@@ -139,23 +139,22 @@ if (response.status === 200) ok('HeadBucket', bucket);
 else bad('HeadBucket', `HTTP ${response.status}`);
 
 // 3. PutObject
-// 注意：百度返回的 md5 是"云端哈希"，不是文件真实 MD5（见 doc.md），所以只校验有值。
+// 不做 MD5，所以没有 ETag 可校验；只要求 200 且 HEAD 回的大小一致。
 const key = `probe/hello-${Date.now()}.txt`;
 const payload = new TextEncoder().encode('hello from abdds-s3\n');
 
 response = await signedRequest({ method: 'PUT', path: `/${bucket}/${key}`, body: payload });
 body = await response.text();
-if (response.status === 200) {
-  const etag = (response.headers.get('etag') ?? '').replace(/"/g, '');
-  etag ? ok('PutObject', `${key} etag=${etag}`) : bad('PutObject', '没有返回 ETag');
-} else {
-  bad('PutObject', `HTTP ${response.status} ${body.slice(0, 300)}`);
-}
+if (response.status === 200) ok('PutObject', key);
+else bad('PutObject', `HTTP ${response.status} ${body.slice(0, 300)}`);
 
 // 4. HeadObject
 response = await signedRequest({ method: 'HEAD', path: `/${bucket}/${key}` });
 if (response.status === 200) {
-  ok('HeadObject', `size=${response.headers.get('content-length')} etag=${(response.headers.get('etag') ?? '').replace(/"/g, '')}`);
+  const size = Number(response.headers.get('content-length'));
+  size === payload.length
+    ? ok('HeadObject', `size=${size}`)
+    : bad('HeadObject', `size=${size}，期望 ${payload.length}`);
 } else {
   bad('HeadObject', `HTTP ${response.status}`);
 }
@@ -230,16 +229,12 @@ response = await signedRequest({ method: 'GET', path: '/', tamper: true });
 body = await response.text();
 response.status === 403 ? ok('错误签名被拒', '403') : bad('错误签名被拒', `HTTP ${response.status}`);
 
-// 12. 错误 region：S3 官方就是 400 AuthorizationHeaderMalformed，不是 403
+// 12. region 不校验：用 us-east-1 签名也该正常 200
 response = await signedRequest({ method: 'GET', path: '/', signRegion: 'us-east-1' });
 body = await response.text();
-const code = /<Code>(.*?)<\/Code>/.exec(body)?.[1] ?? '';
-const message = /<Message>(.*?)<\/Message>/.exec(body)?.[1] ?? '';
-if ([400, 403].includes(response.status) && code) {
-  ok('错误 region 被拒', `${response.status} ${code} ${message.slice(0, 60)}`);
-} else {
-  bad('错误 region 被拒', `HTTP ${response.status} ${body.slice(0, 300)}`);
-}
+response.status === 200
+  ? ok('任意 region 可用', 'us-east-1 签名的请求也被接受')
+  : bad('任意 region 可用', `HTTP ${response.status} ${body.slice(0, 300)}`);
 
 // 13. 分片上传应 501
 response = await signedRequest({ method: 'POST', path: `/${bucket}/big.bin`, query: { uploads: '' } });

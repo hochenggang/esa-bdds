@@ -11,7 +11,7 @@ const DEFAULTS = {
   kvNamespace: 'abdds_kv',
   tokenKey: 'abdds-token',
   refreshAheadSeconds: 600,
-  /** 单步上传要整包读进内存，还要算一次 MD5；16 MB 给 CPU 与内存留了余量。 */
+  /** 单步上传要整包读进内存；16 MB 给 CPU 与内存留了余量。 */
   maxUploadBytes: 16 * 1024 * 1024,
   subrequestBudget: 4,
   downloadMode: 'auto',
@@ -20,6 +20,8 @@ const DEFAULTS = {
   presignMaxExpires: 604800,
   /** 自检/探测页默认关闭：它们能读元信息、甚至直接把文件下载下来。 */
   debugMode: false,
+  /** 浏览器直连（预签名 URL、网页上传）要跨域；`*` 表示不限来源。 */
+  corsOrigin: '*',
 };
 
 const ALIASES = {
@@ -39,6 +41,7 @@ const ALIASES = {
   subrequestBudget: ['SUBREQUEST_BUDGET'],
   buckets: ['BUCKETS'],
   debugMode: ['DEBUG_MODE', 'DEBUG'],
+  corsOrigin: ['CORS_ORIGIN', 'CORS_ALLOW_ORIGIN'],
   quiet: ['QUIET'],
 };
 
@@ -55,6 +58,12 @@ function pick(env, key, fallback) {
 function toInt(value, fallback) {
   const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+/** `off` / `none` / `disabled` 等于关掉跨域；其余原样当来源用（默认 `*`）。 */
+function toCorsOrigin(value) {
+  const text = String(value ?? '').trim();
+  return /^(off|none|disabled|0)$/i.test(text) ? '' : text;
 }
 
 /** 认 1/true/on/yes/enabled，其余一律当关闭 —— 安全开关宁可少开。 */
@@ -94,6 +103,7 @@ export function loadConfig(env = {}) {
     downloadMode: pick(env, 'downloadMode', DEFAULTS.downloadMode),
     presignMaxExpires: DEFAULTS.presignMaxExpires,
     debugMode: toBool(pick(env, 'debugMode', ''), DEFAULTS.debugMode),
+    corsOrigin: toCorsOrigin(pick(env, 'corsOrigin', DEFAULTS.corsOrigin)),
     quiet: pick(env, 'quiet', '') === '1',
   };
 }

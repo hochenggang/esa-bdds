@@ -53,12 +53,10 @@ test('尾部字符被改动 → SignatureDoesNotMatch', async () => {
   );
 });
 
-test('region 不匹配 → AuthorizationHeaderMalformed', async () => {
+test('region 不校验：服务端配 us-east-1、客户端签 esa 也放行', async () => {
   const request = await signRequest({ method: 'GET', path: '/backup/a' });
-  await assert.rejects(
-    () => verifyRequest(request, baseConfig({ region: 'cn-hangzhou' })),
-    (error) => error.code === 'AuthorizationHeaderMalformed',
-  );
+  const auth = await verifyRequest(request, baseConfig({ region: 'us-east-1' }));
+  assert.equal(auth.accessKeyId, ACCESS_KEY);
 });
 
 test('AK 不匹配 → InvalidAccessKeyId', async () => {

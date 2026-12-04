@@ -1,10 +1,6 @@
 # abdds-s3
 
-跑在**阿里云 ESA 边缘函数**上的最小 S3 兼容网关，后端是**百度网盘**，用来备份少量重要配置文件。
-
-它只做一件事：让 `aws s3 cp` / `rclone copy` 这类工具，把一个 S3 端点背后的对象，落到百度网盘 `/apps/{应用名}/{桶}/{key}`。
-
-
+跑在**阿里云 ESA 边缘函数**上的最小 S3 兼容网关，后端是**百度网盘**。目标只有一个：让 `aws s3 cp` / `rclone copy` 能往百度网盘 `/apps/{应用名}/{桶}/{key}` 备份几个配置文件。
 
 ```
 S3 客户端 ──SigV4──▶ ESA 边缘函数 ──OAuth──▶ 百度网盘开放平台
@@ -12,192 +8,112 @@ S3 客户端 ──SigV4──▶ ESA 边缘函数 ──OAuth──▶ 百度�
                        └─ EdgeKV：access_token / refresh_token
 ```
 
-## 能力边界（先看这段）
+## 能力边界
 
-支持：
+| 操作 | S3 API | 说明 |
+| --- | --- | --- |
+| 列桶 | `GET /` | 桶来自 `BUCKETS` 环境变量，纯虚拟概念，网盘上没有对应者 |
+| 建桶 / 查桶 / 删桶 | `PUT` `HEAD` `DELETE /{bucket}` | 建桶 = 建目录；查桶只看配置不打网盘；删桶不删数据 |
+| 列对象 | `GET /{bucket}?list-type=2`（兼容 v1） | `prefix` / `delimiter` / `max-keys` / `continuation-token` |
+| 批量删除 | `POST /{bucket}?delete` | 一次最多 1000 个 key |
+| 上传 | `PUT /{bucket}/{key}` | 不分片，整包进内存，一次单步上传 |
+| 下载 | `GET /{bucket}/{key}` | 默认中转字节流（200/206，支持 Range），失败才退回 302 |
+| 元信息 | `HEAD /{bucket}/{key}` | size + Last-Modified，**没有 ETag** |
+| 删除 | `DELETE /{bucket}/{key}` | 幂等，不存在也 204 |
 
+不支持（统一 `501 NotImplemented`）：分片上传（`?uploads` / `?partNumber` / `?uploadId`）、`CopyObject`、ACL、tagging、versioning、lifecycle、policy、select、restore。
 
+三条使用约束：
 
-| 操作           | S3 API                              | 备注                                                         |
-| ------------ | ----------------------------------- | ---------------------------------------------------------- |
-| 列桶           | `GET /`                             | 桶来自 `BUCKETS` 环境变量，是虚拟概念                                   |
-| 建桶 / 查桶 / 删桶 | `PUT/HEAD/DELETE /{bucket}`         | 建桶 = 在网盘里建目录；删桶不删数据                                        |
-| 列对象          | `GET /{bucket}?list-type=2`（也兼容 v1） | `prefix` / `delimiter` / `max-keys` / `continuation-token` |
-| 批量删除         | `POST /{bucket}?delete`             | 一次最多 1000 个 key                                            |
-| 上传           | `PUT /{bucket}/{key}`               | **单步上传**，整包进内存                                             |
-| 下载           | `GET /{bucket}/{key}`               | **302** 到带 token 的 dlink；可选代理模式                            |
-| 元信息          | `HEAD /{bucket}/{key}`              | 返回 size / ETag (MD5) / Last-Modified                       |
-| 删除           | `DELETE /{bucket}/{key}`            | 幂等，不存在也返回 204                                              |
+- **单文件不超过 `MAX_UPLOAD_BYTES`（默认 16 MB）**，且要让客户端的分片阈值高于它，否则会撞上 501。
+- 只支持 **path-style**（`https://host/{bucket}/{key}`）。自定义 endpoint 下 aws cli / rclone 默认就是 path-style；`bucket.host/key` 不解析。
+- **region 随便填**，服务端不校验（`S3_REGION` 只影响 `GetBucketLocation` 的返回）。
 
-明确不支持（统一返回 `501 NotImplemented`）：分片上传（`?uploads` / `?partNumber` / `?uploadId`）、`CopyObject`、ACL、tagging、versioning、lifecycle、CORS、policy、select、restore。
+### 每个操作打几次百度接口
 
-因此：**单个文件不超过&#x20;**`MAX_UPLOAD_BYTES`**（默认 16 MB，16777216 字节）**，也别让 aws cli 触发分片（见下方 "客户端配置"）。
+ESA 单次执行上限 **4 个子请求**，所以这个数字是硬约束：
 
-另外只支持 **path-style**（`https://host/{bucket}/{key}`）。自定义 endpoint 下 aws cli /rclone 默认就是 path-style，不用额外设置；虚拟主机风格（`bucket.host/key`）不解析。
+| 操作 | 子请求 | 说明 |
+| --- | --- | --- |
+| `GET /`、`HEAD /{bucket}` | 0 | 纯配置判断 |
+| `PUT /{bucket}` | 1 | `mkdir` |
+| `HEAD /{bucket}/{key}` | 1 | 一次 `meta`，取 size 与 mtime |
+| `GET /{bucket}/{key}`（`auto` / `proxy`） | 3 | `meta` + `file?method=download`（302）+ 真实文件地址（200） |
+| `GET /{bucket}/{key}`（`redirect`） | 1 | 只要 `meta`，302 让客户端自己跟 |
+| `PUT /{bucket}/{key}` | 3 | `precreate` → `locateupload` → 单步 `method=upload` |
+| 同上，配了 `UPLOAD_HOST` | **1** | 域名写死，前两步整段跳过 |
+| 同上，但父目录是新建的 | +1 / 层 | isolate 级缓存住，同目录第二次不再要 |
+| 任何操作，恰好需要续 token | +1 | `refresh_token` 换新 token |
 
-## 目录结构
+最紧的是"新建目录的 PUT"和"需要续期的 GET"，都正好 4 个，没有余量。
 
-
-
-```
-src/
-  index.js        ESA 入口（fetch(request, context, env)）
-  app.js          组装运行时，分派 /-/ 引导路由与 S3 协议路由
-  s3.js           S3 协议层：路由、鉴权、XML 响应
-  sigv4.js        SigV4 校验（header + presigned）
-  aws-chunked.js  aws-chunked 请求体解码
-  s3xml.js        S3 XML 序列化/解析
-  backend.js      ← 唯一的"后端文件接口"：stat/read/write/remove/list
-  pan.js          百度网盘 REST 客户端（带子请求预算）
-  tokens.js       token 存取、提前刷新、并发轮换兜底
-  kv.js           EdgeKV 绑定
-  md5.js          纯 JS MD5（WebCrypto 没有 MD5）
-  errors.js       错误码 → HTTP 状态
-  bootstrap.js    /-/auth、/-/code、/-/status、/-/debug、/-/logout
-test/             node:test，62 个用例
-scripts/build.mjs esbuild 打成单文件
-```
-
-换后端只需要重写 `backend.js` 暴露的那五个方法，S3 协议层不用动。
+**上传怎么压到 1 次**：单步上传接口本身一次 POST 就落盘，但它必须在 `{UPLOAD_HOST}` 上调用；这个域名要走 `locateupload`，而 `locateupload` 必须先有 `precreate` 返回的 `uploadid`。`upload` 调用本身并不带 `uploadid`，所以把 `UPLOAD_HOST` 配死（如 `c3.pcs.baidu.com`）就能把前两步全省掉。
 
 ## 部署
 
 ### 1. 建 KV 命名空间
 
-ESA 控制台 →「边缘计算和 AI」→「KV 存储」→ 创建命名空间，名字与 `KV_NAMESPACE` 一致（默认 `abdds_kv`）。
-
-单命名空间 1 GB、value ≤ 1.8 MB，够存 token。
+控制台 →「边缘计算和 AI」→「KV 存储」→ 新建，名字与 `KV_NAMESPACE` 一致（默认 `abdds_kv`，**大小写敏感**）。单空间 1 GB、value ≤ 1.8 MB，存 token 绰绰有余。
 
 ### 2. 打包
 
-
-
-```
+```bash
 npm install
-npm test          # 62 passed
-npm run build     # dist/index.js，约 36 KB
+npm test          # 101 passed
+npm run build     # → dist/index.js，约 50 KB
 ```
 
 ### 3. 建边缘函数
 
-ESA 控制台 →「边缘函数」→ 新建，运行时选 JavaScript，把 `dist/index.js` 内容贴进去，然后配置环境变量：
+「边缘函数」→ 新建，运行时选 JavaScript，把 `dist/index.js` 内容贴进去，配环境变量：
 
-
-
-| 变量                  | 必填 | 说明                                                            |
-| ------------------- | -- | ------------------------------------------------------------- |
-| `S3_AK`             | ✅  | 给客户端用的 AccessKeyId（自己编，例如 `abdds`）                            |
-| `S3_SK`             | ✅  | 对应的 SecretAccessKey（≥ 32 位随机串）                                |
-| `PAN_CLIENT_ID`     | ✅  | 百度网盘应用的 API Key                                               |
-| `PAN_CLIENT_SECRET` | ✅  | 应用的 Secret Key                                                |
-| `PAN_REDIRECT_URI`  |    | 默认 `oob`：百度授权页直接显示 code，人工复制回来，不需要公网回调 |
-| `S3_REGION`         |    | 默认 `esa`，要和客户端 `--region` 一致                                  |
-| `PAN_APP_NAME`      |    | 默认 `abdds`，即 `/apps/abdds`                                    |
-| `PAN_APP_ROOT`      |    | 覆盖根目录，默认 `/apps/{PAN_APP_NAME}`                               |
-| `BUCKETS`           |    | 逗号分隔，默认等于 `PAN_APP_NAME`                                      |
-| `KV_NAMESPACE`      |    | 默认 `abdds_kv`                                                 |
-| `ADMIN_TOKEN`       | 建议 | 保护 `/-/auth`、`/-/status`、`/-/logout`                          |
-| `MAX_UPLOAD_BYTES`  |    | 默认 16777216（16 MB）                                                    |
-| `DOWNLOAD_MODE`     |    | `redirect`（默认）/ `proxy`                                       |
-| `UPLOAD_HOST`       |    | 固定上传域名，跳过 `locateupload`；仅调试用                                 |
-| `SUBREQUEST_BUDGET` |    | 默认 4，跟平台限制对齐                                                  |
+| 变量 | 必填 | 说明 |
+| --- | --- | --- |
+| `S3_AK` | ✅ | 给客户端用的 AccessKeyId，自己编（如 `abdds`） |
+| `S3_SK` | ✅ | 对应的 SecretAccessKey，≥32 位随机串 |
+| `PAN_CLIENT_ID` | ✅ | 百度网盘应用的 API Key |
+| `PAN_CLIENT_SECRET` | ✅ | 应用的 Secret Key |
+| `ADMIN_TOKEN` | 强烈建议 | 保护 `/-/` 下的管理口，不配等于把清授权、调试探针全放开 |
+| `KV_NAMESPACE` |  | 默认 `abdds_kv` |
+| `PAN_APP_NAME` |  | 默认 `abdds`，即落到 `/apps/abdds` |
+| `PAN_APP_ROOT` |  | 覆盖根目录，默认 `/apps/{PAN_APP_NAME}` |
+| `BUCKETS` |  | 逗号分隔，默认等于 `PAN_APP_NAME` |
+| `PAN_REDIRECT_URI` |  | 默认 `oob`：百度授权页直接显示 code，人工复制，不需要公网回调 |
+| `S3_REGION` |  | 默认 `esa`，只影响 `GetBucketLocation` |
+| `MAX_UPLOAD_BYTES` |  | 默认 `16777216`（16 MB） |
+| `DOWNLOAD_MODE` |  | `auto`（默认）/ `redirect` / `proxy` |
+| `CORS_ORIGIN` |  | 默认 `*`；填具体来源（逗号分隔）只回显命中的 Origin；`off` 关闭 |
+| `UPLOAD_HOST` |  | 写死上传域名，PUT 从 3 个子请求降到 1 个 |
+| `DEBUG_MODE` |  | 默认关；`1` 才放出 `/-/debug*`（还需 `ADMIN_TOKEN`） |
+| `SUBREQUEST_BUDGET` |  | 默认 4，跟平台限制对齐 |
 
 ### 4. 配路由
 
-给函数绑一个路由（例如 `gw.example.com/*`），开启 HTTPS。`/-/auth` 也走同一个域名。
+绑一个路由（如 `gw.example.com/*`），开 HTTPS。`/-/auth` 走同一个域名。
 
-### 5. 走一次 OAuth（人工复制 code）
+### 5. 走一次授权（人工贴 code）
 
-用 `redirect_uri=oob`，**不需要公网回调地址**，也不用在百度后台登记回调。
-
-浏览器打开：
+`redirect_uri=oob`，不用公网回调、不用在百度后台登记回调地址。浏览器打开：
 
 ```
 https://gw.example.com/-/auth?token=<ADMIN_TOKEN>
 ```
 
-页面上两步：
+1. 点「打开百度授权页」→ 登录 → 页面显示一段 `code`，复制；
+2. 粘回输入框提交。
 
-1. 点「打开百度授权页」→ 登录百度账号 → 页面直接显示一段 `code`，点复制；
-2. 回到刚才的页面，把 code 粘进输入框 → 提交。
-
-提交后 access_token / refresh_token 写进 KV，页面显示到期时间。code 10 分钟有效、一次性。
-
-没有浏览器也可以直接 curl：
+code 10 分钟有效、一次性；成功后 access_token / refresh_token 写进 KV。没有浏览器就 curl：
 
 ```bash
 curl "https://gw.example.com/-/code?token=<ADMIN_TOKEN>&code=<CODE>"
 curl "https://gw.example.com/-/status?token=<ADMIN_TOKEN>"
 ```
 
-token 到期前 600 秒会自动用 refresh_token 续期，不需要再进浏览器。
-
-**已授权状态下 `/-/auth` 和 `/-/code` 都返回 403**：续期是函数自己做的，没有再走一遍授权的理由；留着这个口子只会让人以为要重新授权，也让别人有机会塞自己的 code 把授权换走。真要换账号或 refresh_token 报废时，先清 KV：
-
-```bash
-curl -X POST -H "Authorization: Bearer <ADMIN_TOKEN>" https://gw.example.com/-/logout
-# 或者直接到 ESA 控制台删 KV 里 token 这个 key
-```
-
-清完 `/-/auth` 自然恢复成正常的授权页。临时想跳过这道拦截，带 `?force=1`——但**它只在配了 `ADMIN_TOKEN` 时才算数**，否则等于人人可绕过。
-
-那个 403 页面上**只有文字说明，没有任何按钮或链接**：一个被顺手打开的页面就能把授权清掉，等于把 DoS 做成了可分享的 URL。清理动作只认显式 `POST /-/logout` 或控制台删 KV。
-
-`ADMIN_TOKEN` 除了 `?token=`，也接受请求头，避免 token 进访问日志和 Referer：
-
-```bash
-curl -H "Authorization: Bearer <ADMIN_TOKEN>" https://gw.example.com/-/status
-curl -H "X-Admin-Token: <ADMIN_TOKEN>" https://gw.example.com/-/debug
-```
-
-### 6. 出问题先看自检页
-
-自检页默认**关闭**。排查问题时把环境变量 `DEBUG_MODE=1` 打开（认 `1/true/on/yes`），重启函数后访问：
-
-```
-https://gw.example.com/-/debug?token=<ADMIN_TOKEN>
-```
-
-`DEBUG_MODE` 关着时，`/-/debug`、`/-/debug/pan`、`/-/debug/meta`、`/-/debug/download`、`/-/debug/raw` 一律返回 404——不给探测者任何"这里有开关"的暗示。授权页 `/-/auth` 不受影响，永远可用。
-
-两个开关是"与"关系：`DEBUG_MODE=1` 只是把路由放出来，还得配了 `ADMIN_TOKEN` 并带对凭据才给数据；只开 `DEBUG_MODE` 不配 `ADMIN_TOKEN` 一律 403。排完请把 `DEBUG_MODE` 关回去：这几个口能读对象元信息，`/-/debug/download` 甚至能把文件内容直接取回来。
-
-它按顺序探 `kv.put` → `kv.get` → `kv.delete` → `token.read`，每步单独给结果；失败时把 EdgeKV 抛出的原始 message 和 `cause` 链一并打出来，并回显当前生效的 `KV_NAMESPACE`、`appRoot`、`redirectUri`、以及**构建版本 `build`**（确认线上跑的是哪一版，别拿旧包排查新问题）。
-
-后端对不上账时，还有四个只读探针（同样要求 `ADMIN_TOKEN` 已配置且凭据正确）：
-
-```
-/-/debug/pan?key=probe/a.txt
-/-/debug/meta?path=/apps/<app>/<bucket>/probe/a.txt&dlink=1&web=1
-/-/debug/download?key=probe/a.txt&via=xpan&follow=2
-/-/debug/raw?url=https://d.pcs.baidu.com/file/xxx&ua=client&range=bytes=0-9
-```
-
-| 探针 | 干什么 | 可用参数 |
-| --- | --- | --- |
-| `/-/debug/pan` | `meta(bucketDir)` / `meta(key)` / `meta(key,dlink=1)` / `list` 各一次，给原始 errno | `bucket`、`key` |
-| `/-/debug/meta` | 只打一次 `method=meta`，**除 `path` 外的 query 全部原样透传给百度**，回 `fields` / `hasDlink` / 完整对象 | `path` + 任意百度参数 |
-| `/-/debug/download` | 逐跳跟下载地址，返回每一跳的状态、主机、耗时、开头内容 | `via=dlink\|xpan\|all`、`ua=pan\|client`、`range`、`follow=0-2`、`sample=8-96`、`timeout` |
-| `/-/debug/raw` | 单独打一个百度系 URL（含 302 后的真实文件地址），试 UA / Range；只允许 `*.baidu.com`、`*.baidupcs.com`、`*.bcebos.com` | `url` + 同上 |
-
-三者的 `follow` 都会**手动**跟 302（不丢 UA），最多两跳——边缘函数单次只有 4 个子请求，`meta` 占 1 个，探测别贪。
-
-`meta` 对不存在的路径有时**直接回 HTTP 404 且没有 JSON**，网关把它当"不存在"（404），不再冒 500。
-
-线上所有走 KV 的请求同时 500，99% 是这两件事：
-
-* 控制台没建同名存储空间，或名字和 `KV_NAMESPACE` 不一致（默认 `abdds_kv`，**大小写敏感**）；
-* 函数与空间不在同一个阿里云账号下。
-
-EdgeKV 的业务错误会被平台包成 `caught an error during running EdgeKV.put`，真正原因只在 `cause` 里——所以网关统一用 `describeError()` 把 cause 链拼出来再返回，不吞消息。
+之后 token 在到期前 600 秒自动用 refresh_token 续期，不用再进浏览器。
 
 ## 客户端配置
 
-先用预签名或 s3api 验一下通不通：
-
-
-
-```
+```bash
 export AWS_ACCESS_KEY_ID=abdds
 export AWS_SECRET_ACCESS_KEY=<S3_SK>
 S3="aws --endpoint-url https://gw.example.com --region esa"
@@ -209,22 +125,16 @@ $S3 s3api list-objects-v2 --bucket backup --prefix etc/
 $S3 s3 cp s3://backup/etc/nginx.conf ./restore.conf
 ```
 
-aws cli 超过 8 MB 会自动转分片上传（本网关不支持），把它调高：
+aws cli 默认 8 MB 就转分片上传（本网关不支持），调高：
 
-
-
-```
+```bash
 aws configure set default.s3.multipart_threshold 16MB
 aws configure set default.s3.multipart_chunksize 16MB
 ```
 
-或直接在 `~/.aws/config` 里写 `s3 = { "multipart_threshold": "16MB" }`。
+rclone（默认 200 MB 才切片，正好不用改）：
 
-rclone（默认 200 MB 才切片，正好）：
-
-
-
-```
+```ini
 [abdds]
 type = s3
 provider = Other
@@ -234,113 +144,158 @@ endpoint = https://gw.example.com
 region = esa
 ```
 
-
-
-```
+```bash
 rclone mkdir abdds:backup
 rclone copy ./conf abdds:backup/etc -v
 ```
 
-## 暴露面：每个口子的实际权限
+## 管理与安全
 
-| 路径 | 方法 | 没配 `ADMIN_TOKEN` 时 | 配了之后 |
+### 每个口子的实际权限
+
+| 路径 | 方法 | 没配 `ADMIN_TOKEN` | 配了之后 |
 | --- | --- | --- | --- |
-| `/-/auth` | GET | 可用（首次授权必须能打开）；**已授权则 403** | 要凭据 |
-| `/-/code` | GET/POST | 可用；**已授权则 403** | 要凭据；`?force=1` 才能覆盖 |
-| `/-/status` | GET | 只回 `authorized`/`expires_at`，不吐桶名、appRoot | 要凭据，回完整配置 |
+| `/-/auth` | GET | 可用（首次授权得能打开）；**已授权则 403** | 要凭据 |
+| `/-/code` | GET/POST | 可用；**已授权则 403** | 要凭据，`?force=1` 才能覆盖 |
+| `/-/status` | GET | 只回 `authorized` / `expires_at` | 要凭据，回完整配置 |
 | `/-/logout` | POST | **403**（拒绝匿名清授权） | 要凭据 |
-| `/-/debug*` | GET | **403**，而且还要 `DEBUG_MODE=1` 才不是 404 | 要凭据 + `DEBUG_MODE=1` |
+| `/-/debug*` | GET | **403** | 要凭据 + `DEBUG_MODE=1` |
 
-几条明确的边界：
+`ADMIN_TOKEN` 支持三种带法，优先用头（query 会进访问日志和 Referer）：
 
-1. **危险口不接受"没配就等于开放"**：`/-/logout`、`/-/debug*`、`?force=1` 都要求 `ADMIN_TOKEN` 真的配了且凭据正确，没配直接 403，不会因为"忘了配"而变成匿名接口。
-2. **只读口最小化**：`/-/status` 在没凭据时只回答"授没授权、什么时候到期"。
-3. **清理授权不能靠打开一个页面**：`/-/auth` 的 403 页只有文字说明，没有任何表单/链接去调 `/-/logout`；清理只认显式 `POST`。
-4. **`/-/` 页面统一带 `no-store` + `no-referrer` + `X-Frame-Options: DENY`**，避免 token 从 Referer 漏给百度、或页面被嵌进别人的 iframe 里点。
-5. 剩下的真实风险就是 `ADMIN_TOKEN` 和 `S3_SK` 本身：`ADMIN_TOKEN` 泄露 ≈ 能换授权能清授权，`S3_SK` 泄露 ≈ 全盘读写。都当密码对待，别进 git、别截图。
+```bash
+curl -H "Authorization: Bearer <ADMIN_TOKEN>" https://gw.example.com/-/status
+curl -H "X-Admin-Token: <ADMIN_TOKEN>" https://gw.example.com/-/debug
+curl "https://gw.example.com/-/status?token=<ADMIN_TOKEN>"
+```
 
-还有一条没法在代码里堵：**首次授权前**（KV 里没有 token）任何知道 URL 的人都能塞自己的 code 把这台网关绑到他的网盘。所以先配好 `ADMIN_TOKEN` 再上线。
+### 已授权就别再走授权流程
 
-## 设计上的几个硬约束
+token 有值就说明授权完成，续期由函数自己做。所以 `/-/auth` 和 `/-/code` 在已授权时直接 403，页面只给文字说明、**不放任何"清授权"按钮**——一个被顺手打开的页面就能清掉授权，等于把 DoS 做成可分享的 URL。
 
-**每次执行最多 4 个子请求。** 一个 PUT 要用掉 3 个（precreate → locateupload → 单步 upload），所以：
+真要换账号或 refresh_token 报废：
 
+```bash
+curl -X POST -H "Authorization: Bearer <ADMIN_TOKEN>" https://gw.example.com/-/logout
+# 或者到控制台直接删 KV 里 token 这个 key
+```
 
+清完 `/-/auth` 恢复成正常授权页。`?force=1` 可跳过这道拦截，但**只在配了 `ADMIN_TOKEN` 时才算数**。
 
-* 父目录用 isolate 级缓存记住，同目录第二次写入仍是 3 个；
+### 自检与探针
 
-* 新目录层级 ≥ 2 时，第一次会返回 `503 SlowDown`，第二次成功（S3 SDK 默认会重试 5xx，用户无感）；
+默认关闭。排查时设 `DEBUG_MODE=1` 重新部署，然后：
 
-* 目录被人在网盘 App 里删掉时，`-9` 会触发缓存整体失效 + 重建，不会卡死。
+```
+/-/debug             KV 四步探测（put/get/delete/token.read）+ 生效配置 + 构建版本 build
+/-/debug/pan         meta(桶目录) / meta(key) / meta(key,dlink=1) / list 各一次，给原始 errno
+/-/debug/meta        只打一次 meta，除 path 外 query 原样透传给百度
+/-/debug/download    逐跳记录下载每一跳的状态、主机、耗时、开头内容
+/-/debug/raw         单独打一个百度系 URL，试 UA / Range（只放行 *.baidu.com / *.baidupcs.com / *.bcebos.com）
+```
 
-**不用分片。** 单步上传接口上限 2 GB，但本项目整包读进内存、还要算一次 MD5，默认放行 16 MB（`16777216`）。再往大调没有意义：边缘函数的 CPU 与内存先撑不住——纯 JS MD5 对 16 MB 也要几十毫秒 CPU，加上整包 buffer 与 `aws-chunked` 重组，基本贴着 100 ms / 单实例内存的红线。真要传大文件，换分片或换后端，别指望调这个值。
+`/-/debug/download` 参数：`via=dlink|xpan|all`、`ua=pan|client`、`range`、`follow=0-2`、`sample=8-96`、`timeout`。它们的 `follow` 都手动跟 302（不丢 UA），最多两跳。
 
-**下载默认 auto：先流式中转，不行退回 302。** 下载地址只有两条：`dlink`（要拼 `&access_token=`）和 xpan 源接口 `file?method=download`（带 token 请求，正常会 302 到真正的文件地址）。
+`build` 字段是打包时间戳，用来确认线上跑的是哪一版，别拿旧包排查新问题。排完记得把 `DEBUG_MODE` 关回去：这些口能读对象元信息，`download` 甚至能取回文件内容。
 
-* `auto`（默认）：函数带 `User-Agent: pan.baidu.com` 去取流，**手动**跟 302（`fetch` 自动跟随会把 UA 带丢，dlink 就 `31326` 命中防盗链），最多两跳；拿到就把字节流传给客户端，支持 Range。失败（非 200/206、网络错误）才退回 302，让客户端自己拉。
-* `redirect`：直接 302，省一个子请求，但客户端 UA 得像 `pan.baidu.com`。
-* `proxy`：只中转，失败直接报错，不退回。
+### 剩下的风险
 
-`s3_handle` 已从候选里删掉：它指向 `bj.newbcs.bae.baidu.com`（bcs 内网域名），边缘侧连不通，实测把 `/-/debug/download` 直接拖成网关 504。
+1. `ADMIN_TOKEN` 未配时，首次授权前任何知道 URL 的人都能塞自己的 code 把网关绑到他的网盘。先配 `ADMIN_TOKEN` 再上线。
+2. `ADMIN_TOKEN` 泄露 ≈ 能换授权、能清授权；`S3_SK` 泄露 ≈ 全盘读写。都当密码对待。
+3. `/-/` 页面统一带 `no-store` + `no-referrer` + `X-Frame-Options: DENY`，避免 token 从 Referer 漏给百度、或页面被嵌进 iframe 里点。
 
-**预签名兼容两种内容哈希。** 预签名 URL 没有显式 `X-Amz-Content-Sha256` 时，不同客户端签的东西不一样：多数 S3 SDK 签 `UNSIGNED-PAYLOAD`，而 `@smithy/signature-v4` 的 `presign()` 签的是**空 body 的真实 sha256**（`e3b0c442…`）。校验时两种都试，第一种不匹配才补算第二次，所以两种客户端的预签名 URL 都能用。
+## 实现取舍
 
-**KV 是最终一致的。** 刚 `put` 进去的 key，立刻 `get` 会直接报 `namespace is not exists`（不是空间没建，是写入还在扩散）。实测扩散从几十秒到几分钟不等，`/-/debug` 隔一会儿重跑就会自己变绿。对应处理：
+### 子请求只有 4 个
 
-* 读失败重试 3 次（0 / 80 / 250 ms），过了就正常返回；
-* 真过不去给 `503 ServiceUnavailable` + `Retry-After`，S3 客户端会自动重试，不会误报成 500 或"未授权"。
+这是所有设计的起点。父目录用 **isolate 级缓存**记住，同目录第二次写入不再 `mkdir`；新目录层级 ≥ 2 时第一次会返回 `503 SlowDown`，第二次成功（S3 SDK 默认重试 5xx，用户无感）；目录被人在网盘 App 里删掉时，`-9` 会让整段缓存失效 + 重建，不会卡死。
 
-refresh\_token 单次有效，并发刷新时输的一方会读到 `invalid_grant`；代码会回读 KV，如果发现 access\_token 已被轮换就复用，避免误判成 "需要重新授权"。极端情况下（KV 延迟 > 700 ms）仍可能要求重新授权，属于已知取舍。
+### 不分片，也不给 ETag
 
-**ETag 优先用真实 MD5。** 百度 `meta`/`list` 的 `md5` 字段是**云端哈希**（doc.md 明确标注，实测也不是 32 位 hex，例如 `4f106d8f6ub55919507bb7bcff5beb74`），但 `block_list[0]` 是真实 MD5。所以：
+分片上传要 5 个以上子请求，直接不做。相应地单文件限制在 `MAX_UPLOAD_BYTES`（默认 16 MB）：整包读进内存 + multipart 封装，已经贴着 100 ms CPU 与单实例内存的红线。
 
-* `PUT` 用本地算的 MD5；
-* `HEAD` / `GET` 用 `block_list[0]`（`meta` 带 `blocks=1`），拿不到才退回云端哈希；
-* `LIST` 因为 `listall` 不带 `blocks`，可能仍是云端哈希。
+ETag 也不给。百度 `meta`/`list` 里的 `md5` 是**云端哈希**（形如 `4f106d8f6ub55919507bb7bcff5beb74`，不是 32 位 hex），本来不能当 ETag；要真实 MD5 就只能本地算，16 MB 就是几千万字节的纯 JS 哈希，白烧 CPU。所以：
 
-rclone 之类会先判断 ETag 是否像 MD5 再比对，所以备份校验能正常走。
+- `PUT` / `HEAD` / `GET` / `LIST` 都不返回 ETag，`meta` 也不再要 `blocks=1`；
+- 唯一还算 MD5 的地方是 `precreate` 的 `block_list`——百度**不接受空数组**（实测 `[]` 就是 `errno 2` 参数错误），只能如实给各 4 MB 片的 MD5；`content-md5` 已不传；
+- 连这一处也想省：配 `UPLOAD_HOST`，`precreate` 整段跳过；
+- 代价：rclone / aws cli 拿不到 ETag 做内容比对，只按 size / 时间判断。S3 客户端允许 ETag 缺省。
 
-**aws-chunked 只重组不验块签名。** `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 的每块签名没有逐块校验，依赖 TLS 与请求头签名。这是为了压住 CPU 与代码量。
+### 下载：先中转，挡不住才 302
 
-**对象列表顺序跟随网盘返回（按名字）。** S3 规范要求字典序，网盘 `list` 的 `order=name` 足够接近；分页 token 用原始游标，翻页不会漏项。
+下载地址实际只有一条：xpan 源接口 `file?method=download`（带 token，正常 302 到 `*.baidupcs.com` 的真实地址）。`dlink` 抓不到——对 App 目录下的文件，百度 `meta?dlink=1`（试过 `&web=1`、`&thumb=0` 三组组合）根本不返回 `dlink`，只给 `s3_handle`，而 `s3_handle` 指向 `bj.newbcs.bae.baidu.com` 内网域名，边缘侧连不通，实测直接把探测拖成网关 504。
+
+三种模式：
+
+- `auto`（默认）：带 `User-Agent: pan.baidu.com` 取流，**手动**跟 302（`fetch` 自动跟随会把 UA 带丢，命中防盗链 `31326`），最多两跳，拿到 200/206 就把字节流传给客户端并透传 `content-length` / `content-range` / Range；失败才退回 302。
+- `redirect`：直接 302，省两个子请求，但客户端 UA 得像 `pan.baidu.com`。
+- `proxy`：只中转，失败直接报错。
+
+### 预签名两种内容哈希都认
+
+预签名 URL 没有显式 `X-Amz-Content-Sha256` 时，不同客户端签的东西不一样：多数 SDK 签 `UNSIGNED-PAYLOAD`，`@smithy/signature-v4` 的 `presign()` 签的是**空 body 的真实 sha256**（`e3b0c442…`）。校验时两种都试，先试默认的，不匹配再补算空 body 哈希，所以两边都能用。
+
+### KV 是最终一致的
+
+刚 `put` 进去的 key，立刻 `get` 会报 `namespace is not exists`（不是空间没建，是写入还在扩散，实测几十秒到几分钟）。处理方式：
+
+- 读失败重试 3 次（0 / 80 / 250 ms）；
+- 真过不去给 `503 ServiceUnavailable` + `Retry-After`，让 S3 客户端自己重试，不冒 500、也不误报"未授权"；
+- refresh_token 单次有效，并发刷新输的一方会读到 `invalid_grant`；代码回读 KV，发现 access_token 已被轮换就复用。极端情况（KV 延迟 > 700 ms）仍可能要求重新授权，属于已知取舍。
+
+EdgeKV 的业务错误会被包成 `caught an error during running EdgeKV.put`，真因只在 `cause` 里，所以统一用 `describeError()` 把 cause 链拼出来再返回。
+
+线上所有走 KV 的请求同时 500，基本就是两件事：控制台没建同名空间（名字大小写敏感），或函数与空间不在同一个阿里云账号下。
+
+### 其他
+
+- **CORS**：默认 `access-control-allow-origin: *`，够浏览器用预签名 URL 下载或直传。`OPTIONS` 预检**不鉴权**直接 204（浏览器不会在预检里带签名），并把请求的 `access-control-request-headers` 原样回显；所有响应（含 403/404、302、流式中转）都带跨域头，否则 JS 连错误码都读不到。只作用于 S3 通道，`/-/` 管理页不加。
+- **aws-chunked 只重组、不验块签名**：`STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 的每块签名没逐块校验，靠 TLS 与请求头签名兜底，为的是压住 CPU 与代码量。
+- **列表顺序**跟随网盘返回（`order=name`），S3 要求字典序，够接近；分页用原始游标。
+- **`meta` 对不存在的路径有时直接回 HTTP 404 且没有 JSON**，网关统一按"不存在"处理，不会冒 500。
+
+## 目录结构
+
+```
+src/
+  index.js         ESA 入口：export default { fetch(request, context, env) }
+  app.js           组装运行时，把 /-/ 管理路由与 S3 路由分开
+  s3.js            S3 协议层：路由、鉴权、XML 响应
+  sigv4.js         SigV4 校验（header + presigned，不校验 region）
+  cors.js          OPTIONS 预检与跨域响应头
+  aws-chunked.js   aws-chunked 请求体解码
+  s3xml.js         S3 XML 序列化 / 解析
+  backend.js       ← 唯一的后端接口：stat/read/write/remove/list 五个方法
+  pan.js           百度网盘 REST 客户端（带子请求预算）
+  tokens.js        token 存取、提前刷新、并发轮换兜底
+  kv.js            EdgeKV 绑定
+  config.js        环境变量 → 配置
+  errors.js        错误码 → HTTP 状态
+  paths.js         key ↔ 网盘路径
+  md5.js           纯 JS MD5（只给 precreate 的 block_list 用）
+  util.js          编码、HMAC、sleep 等小工具
+  bootstrap.js     /-/auth、/-/code、/-/status、/-/logout、/-/debug*
+test/              node:test，101 个用例
+scripts/build.mjs  esbuild 打成单文件，注入 build 时间戳
+scripts/live.mjs   对已部署网关跑真机冒烟
+```
+
+换后端只需要重写 `backend.js` 那五个方法，S3 协议层不用动。
 
 ## 测试
 
-
-
-```
+```bash
 npm test
 ```
 
+- SigV4 用官方 `@smithy/signature-v4` 当 oracle 反向校验：header、presigned、篡改、时钟偏移、任意 region；
+- 端到端用假的百度网盘服务 + 假的 EdgeKV，覆盖 PUT/GET/HEAD/DELETE/List/DeleteObjects、503 未授权、子请求预算、目录被删、`%2F` 与空格 key、aws-chunked、预签名取内容；
+- 管理口覆盖授权页、`/-/code` 的 GET 与表单提交、粘贴整段回调 URL、已授权即 403、`ADMIN_TOKEN` 未配时的拒绝、`DEBUG_MODE` 开关、跨域。
 
+真机冒烟（对已部署的网关）：
 
-* SigV4 用官方 `@smithy/signature-v4` 当 oracle 反向校验（header、presigned、篡改、时钟偏移、region 不匹配）；
-
-* 端到端用假的百度网盘服务 + 假的 EdgeKV，覆盖 PUT/GET/HEAD/DELETE/List/DeleteObjects、503 未授权、子请求预算、目录被删、`%2F` 与空格 key、aws-chunked；
-* 引导流程覆盖 `/-/auth` 页面、`/-/code` 的 GET/表单提交、粘贴整段回调 URL 的容错、ADMIN_TOKEN 鉴权、logout。
-
-所有用例都是代码级模拟，另外有一套对已部署网关跑的真机冒烟：
-
-```
+```bash
 ENDPOINT=https://s3-bdds.imhcg.cn S3_AK=... S3_SK=... REGION=esa node scripts/live.mjs
 ```
 
-覆盖 ListBuckets / HeadBucket / PUT / HEAD / GET（含内容比对）/ 列表与 delimiter / 删除与删后 404 / 错误签名 / 错误 region / 分片 501 / **Range 206** / **预签名 URL 直连** / **中文与空格 key 往返**。`KEEP=1` 可保留测试对象，方便接着用 `/-/debug/*` 复查。
-
-## 为什么下载不走 `meta?dlink=1`
-
-想省子请求，最理想的是"路径 → dlink 一次搞定"，然后 302 甩给客户端。线上实测三种组合都拿不到 dlink：
-
-```
-&dlink=1 / &dlink=1&web=1 / &dlink=1&web=1&thumb=0   → hasDlink 全是 false（对象 41 个字段）
-```
-
-返回里有 `md5` / `block_list` / `s3_handle`，**唯独没有 `dlink`**——百度对这个 App 目录下的文件不给直链。所以下载地址只能退到 `file?method=download`（带 token，正常 302 到真正的文件地址，实测 302 落到 `*.baidupcs.com`，内容可取，UA 无关，Range 可用）。
-
-想自己验证某个参数组合能不能拿到 dlink，用通用探针（query 原样透传给百度）：
-
-```
-/-/debug/meta?path=/apps/baidu_oss/baidu_oss/probe/a.txt&dlink=1&web=1
-```
-
-返回里 `hasDlink` 为 `true` 就说明这条路通，`read()` 会自动优先用它（代码里 `dlink` 永远排在 `xpan` 前面）。
+15 项：ListBuckets / HeadBucket / Put / Head / Get（含内容比对）/ ListV2 / Delimiter / Delete / 删后 404 / 错误签名 403 / 任意 region / 分片 501 / Range 206 / 预签名 URL 直连 / 中文与空格 key。`KEEP=1` 保留测试对象，方便接着用 `/-/debug/*` 复查。

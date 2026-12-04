@@ -68,12 +68,11 @@ export class PanClient {
     }
   }
 
-  async meta({ path, withDlink = false, withBlocks = false }) {
+  async meta({ path, withDlink = false }) {
     const extra = {
       dlink: withDlink ? 1 : 0,
-      // dlink / thumbs / block_list 只在 web=1 时返回；blocks=1 才带 block_list
-      web: withDlink || withBlocks ? 1 : 0,
-      blocks: withBlocks ? 1 : 0,
+      // dlink 只在 web=1 时返回
+      web: withDlink ? 1 : 0,
     };
     try {
       return await this.metaRaw({ path, extra });
@@ -136,9 +135,14 @@ export class PanClient {
     );
   }
 
-  /** ---- 上传：precreate → locateupload → 单步 upload ---- */
+  /** ---- 上传：precreate（可选）→ locateupload（可选）→ 单步 upload ---- */
 
-  async precreate({ path, size, blockList, contentMd5 }) {
+  /**
+   * `block_list` 必填且**不能是空数组**（实测 `[]` 直接 errno 2 参数错误），
+   * 只能如实给出各 4 MB 分片的 MD5。所以不配 UPLOAD_HOST 时这块 CPU 省不掉；
+   * 配了就一直走单步 upload，压根不调这个接口。
+   */
+  async precreate({ path, size, blockList }) {
     return this.#call((token) =>
       this.#json(
         `${PAN_HOST}/rest/2.0/xpan/file`,
@@ -150,7 +154,6 @@ export class PanClient {
           autoinit: 1,
           rtype: 3, // 覆盖同名文件，符合 S3 PUT 语义
           block_list: JSON.stringify(blockList),
-          'content-md5': contentMd5,
         },
       ),
     );

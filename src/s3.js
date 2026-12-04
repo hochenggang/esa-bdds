@@ -146,8 +146,8 @@ async function handleObject(request, url, bucket, key, ctx, requestId) {
     }
     case 'PUT': {
       const body = await readAndVerify(request, ctx);
-      const result = await ctx.backend.write(bucket, key, body);
-      return empty(200, { 'x-amz-request-id': requestId, etag: `"${result.etag}"` });
+      await ctx.backend.write(bucket, key, body);
+      return empty(200, { 'x-amz-request-id': requestId });
     }
     case 'DELETE': {
       await authenticate(request, ctx);
@@ -235,7 +235,6 @@ function safeDecodeChunked(raw) {
 function redirectOrHead(method, item, requestId) {
   const headers = {
     'x-amz-request-id': requestId,
-    etag: item.etag ? `"${item.etag}"` : undefined,
     'last-modified': new Date(item.mtime).toUTCString(),
     'accept-ranges': 'bytes',
     'cache-control': 'no-store',
@@ -269,7 +268,6 @@ async function proxyDownload(request, item, requestId) {
     'accept-ranges': 'bytes',
     'cache-control': 'no-store',
     'x-amz-request-id': requestId,
-    etag: item.etag ? `"${item.etag}"` : undefined,
   };
   const length = upstream.headers.get('content-length');
   if (length) headers['content-length'] = length;

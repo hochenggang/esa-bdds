@@ -82,19 +82,27 @@ test('CopyObject 未实现 → 501', async () => {
   assert.equal(response.status, 501);
 });
 
-test('etag 与内容 MD5 一致，供 rclone 校验', async () => {
+test('PUT 与 HEAD 都不返回 ETag（不算 MD5），但大小照样对', async () => {
   const pan = setup();
   const body = new TextEncoder().encode('important config\n');
-  const response = await put('/backup/etag.conf', body);
-  assert.equal(response.headers.get('etag'), `"${md5Hex(body)}"`);
-  assert.equal(pan.state.files.get('/apps/abdds/backup/etag.conf').md5, md5Hex(body));
+  const response = await put('/backup/noetag.conf', body);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('etag'), null);
+  assert.equal(pan.state.files.get('/apps/abdds/backup/noetag.conf').size, body.length);
+
+  const head = await handleRequest(
+    await signRequest({ method: 'HEAD', path: '/backup/noetag.conf' }),
+    baseEnv(),
+  );
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('content-length'), String(body.length));
+  assert.equal(head.headers.get('etag'), null);
 });
 
 test('PUT 空文件也能成功', async () => {
   const pan = setup();
   const response = await put('/backup/empty.conf', new Uint8Array(0));
   assert.equal(response.status, 200);
-  assert.equal(response.headers.get('etag'), '"d41d8cd98f00b204e9800998ecf8427e"');
   assert.equal(pan.state.files.get('/apps/abdds/backup/empty.conf').size, 0);
 });
 

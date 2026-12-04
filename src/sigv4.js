@@ -74,7 +74,12 @@ function parseAmzDate(value) {
   return Math.floor(Date.UTC(+y, +m - 1, +d, +hh, +mm, +ss) / 1000);
 }
 
-function parseCredential(value, expectedAccessKeyId, expectedRegion) {  const parts = (value ?? '').split('/');
+/**
+ * region **不校验**：签名密钥本来就按客户端声明的那一段算，region 只是 scope 的一部分。
+ * aws cli 默认 us-east-1、rclone 可能填 auto，都让它们过，别逼用户对齐。
+ */
+function parseCredential(value, expectedAccessKeyId) {
+  const parts = (value ?? '').split('/');
   if (parts.length !== 5) {
     throw errors.authorizationHeaderMalformed('Credential must be <access-key>/<date>/<region>/s3/aws4_request.');
   }
@@ -84,11 +89,6 @@ function parseCredential(value, expectedAccessKeyId, expectedRegion) {  const pa
   }
   if (accessKeyId !== expectedAccessKeyId) {
     throw errors.invalidAccessKey();
-  }
-  if (region !== expectedRegion) {
-    throw errors.authorizationHeaderMalformed(
-      `Credential should be scoped to region '${expectedRegion}', not '${region}'.`,
-    );
   }
   return { accessKeyId, date, region };
 }
@@ -172,7 +172,7 @@ export async function verifyRequest(request, config, options = {}) {
     payloadHash = request.headers.get('x-amz-content-sha256') ?? (await sha256Hex(rawBody));
   }
 
-  const scope = parseCredential(credential, config.accessKeyId, config.region);
+  const scope = parseCredential(credential, config.accessKeyId);
   const requestTime = parseAmzDate(amzDate);
   if (requestTime === null) {
     throw errors.authorizationHeaderMalformed('X-Amz-Date must look like 20261204T101010Z.');

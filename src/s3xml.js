@@ -61,7 +61,7 @@ export function locationXml(region) {
  * @param {boolean} params.truncated
  * @param {string|undefined} params.nextToken 仅 v2
  * @param {string|undefined} params.marker 仅 v1 的 NextMarker
- * @param {Array<{key:string,size:number,etag:string,lastModified:number}>} params.contents
+ * @param {Array<{key:string,size:number,lastModified:number}>} params.contents
  * @param {string[]} params.commonPrefixes
  * @param {boolean} params.v2
  */
@@ -72,7 +72,7 @@ export function listObjectsXml(params) {
         '<Contents>' +
         `<Key>${escapeXml(item.key)}</Key>` +
         `<LastModified>${new Date(item.lastModified).toISOString()}</LastModified>` +
-        `<ETag>&quot;${escapeXml(item.etag)}&quot;</ETag>` +
+        // 不算 MD5，所以没有 ETag 可给；缺这个元素 S3 客户端是允许的
         `<Size>${item.size}</Size>` +
         '<StorageClass>STANDARD</StorageClass></Contents>',
     )

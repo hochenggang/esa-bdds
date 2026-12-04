@@ -1,6 +1,7 @@
 import { createBackend } from './backend.js';
 import { handleBootstrap } from './bootstrap.js';
 import { loadConfig, missingConfig } from './config.js';
+import { preflightResponse, withCors } from './cors.js';
 import { toS3Error } from './errors.js';
 import { openKv } from './kv.js';
 import { createBudget, PanClient } from './pan.js';
@@ -34,7 +35,10 @@ export async function handleRequest(request, bindings = {}) {
     }
   }
 
-  return handleS3(request, runtime);
+  // 预检不鉴权：浏览器不会在 OPTIONS 里带签名，也不该让它先过鉴权。
+  if (request.method === 'OPTIONS') return preflightResponse(config, request);
+
+  return withCors(await handleS3(request, runtime), config, request);
 }
 
 export function createRuntime(config) {

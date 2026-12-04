@@ -35,7 +35,7 @@ test('PUT 对象：自动建父目录 + 单步上传', async () => {
 
   const response = await call(pan, { method: 'PUT', path: '/backup/etc/nginx.conf', body });
   assert.equal(response.status, 200);
-  assert.equal(response.headers.get('etag'), `"${md5Hex(body)}"`);
+  assert.equal(response.headers.get('etag'), null, '不算 MD5，也就没有 ETag');
 
   const stored = pan.state.files.get('/apps/abdds/backup/etc/nginx.conf');
   assert.ok(stored, '文件应落在百度网盘路径下');
@@ -68,7 +68,7 @@ test('GET 对象返回 302 到带 token 的 dlink', async () => {
   assert.match(location, /access_token=at-old/);
 });
 
-test('HEAD 对象返回大小与 ETag', async () => {
+test('HEAD 对象返回大小，不带 ETag', async () => {
   const pan = setup();
   const body = new TextEncoder().encode('12345');
   await call(pan, { method: 'PUT', path: '/backup/a.txt', body });
@@ -77,7 +77,7 @@ test('HEAD 对象返回大小与 ETag', async () => {
   const response = await handleRequest(request, baseEnv());
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('content-length'), '5');
-  assert.equal(response.headers.get('etag'), `"${md5Hex(body)}"`);
+  assert.equal(response.headers.get('etag'), null);
 });
 
 test('ListObjectsV2 折叠 CommonPrefixes', async () => {
@@ -267,4 +267,24 @@ test('auto 模式：上游 302 会带 UA 跟一跳', async () => {
   assert.equal(await response.text(), 'hi');
   assert.equal(seen.length, 2);
   assert.equal(seen[1].ua, 'pan.baidu.com');
+});
+
+test('预签名 URL 在默认 auto 模式下也能取到内容（不只 302）', async () => {
+  const pan = setup();
+  await call(pan, { method: 'PUT', path: '/backup/p.txt', body: new TextEncoder().encode('signed body') });
+
+  globalThis.fetch = async (url, init) =>
+    String(url).startsWith('https://d.pcs.baidu.com/')
+      ? new Response('signed body', {
+          status: 200,
+          headers: { 'content-type': 'text/plain', 'content-length': '11' },
+        })
+      : pan.fetch(url, init);
+
+  const request = await signRequest({ method: 'GET', path: '/backup/p.txt', presign: true, expiresIn: 300 });
+  const response = await handleRequest(request, baseEnv());
+
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'signed body');
+  assert.equal(response.headers.get('content-length'), '11');
 });

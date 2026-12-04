@@ -7,26 +7,13 @@
  */
 
 import { errors } from './errors.js';
-import { md5Hex, chunkMd5s } from './md5.js';
+import { chunkMd5s } from './md5.js';
 import { baseName, joinPath, parentPath } from './paths.js';
 import { isNotFoundCode, PanError, UPLOAD_CHUNK_SIZE } from './pan.js';
 
 const MAX_KNOWN_DIRS = 500;
 const DOWNLOAD_ENDPOINT = 'https://pan.baidu.com/rest/2.0/xpan/file';
 const APP_ID = '250528';
-
-/**
- * 百度 `md5` 字段是云端哈希（不是内容 MD5），但 `block_list[0]` 是真实 MD5。
- * 有就用真实的，没有退回云端哈希 —— 至少保证同一个文件每次返回一致。
- */
-function realMd5(item) {
-  const first = Array.isArray(item?.block_list) ? item.block_list[0] : null;
-  return typeof first === 'string' && /^[0-9a-f]{32}$/i.test(first) ? first.toLowerCase() : null;
-}
-
-function etagOf(item) {
-  return realMd5(item) ?? String(item?.md5 ?? '');
-}
 
 /**
  * 一个对象可能的下载地址，按优先级排列；第一个就是 read() 用的。
@@ -137,27 +124,25 @@ export function createBackend({ config, client, tokens }) {
     },
 
     async stat(bucket, key) {
-      const item = await client.meta({ path: objectPath(bucket, key), withBlocks: true });
+      const item = await client.meta({ path: objectPath(bucket, key) });
       if (!item || item.isdir) return null;
       return {
         size: Number(item.size) || 0,
-        etag: etagOf(item),
         mtime: secondsToMillis(item.server_mtime ?? item.mtime),
       };
     },
 
     /**
      * 返回下载地址，交给 302。
-     * 优先级：dlink（要拼 access_token）→ s3_handle（自带签名，App 目录常见）→ xpan 源接口。
+     * 优先级：dlink（要拼 access_token）→ xpan 源接口。
      */
     async read(bucket, key) {
-      const item = await client.meta({ path: objectPath(bucket, key), withDlink: true, withBlocks: true });
+      const item = await client.meta({ path: objectPath(bucket, key), withDlink: true });
       if (!item || item.isdir) return null;
       const token = (await tokens.ensure()).access_token;
       return {
         ...downloadUrlOf(item, token),
         size: Number(item.size) || 0,
-        etag: etagOf(item),
         mtime: secondsToMillis(item.server_mtime ?? item.mtime),
       };
     },
@@ -166,19 +151,23 @@ export function createBackend({ config, client, tokens }) {
       const path = objectPath(bucket, key);
       await ensureParents(bucket, key);
 
-      // 本地算的就是内容真实 MD5，比百度返回的"云端哈希"更适合当 ETag。
-      const etag = md5Hex(bytes);
       try {
-        // 单步上传：precreate 只用来拿 uploadid，真正落盘靠一次 multipart POST。
-        const precreate = await client.precreate({
-          path,
-          size: bytes.length,
-          blockList: chunkMd5s(bytes, UPLOAD_CHUNK_SIZE),
-          contentMd5: etag,
-        });
-        const host = config.uploadHost || (await client.locateUpload({ path, uploadid: precreate.uploadid }));
+        // uploadid 唯一的用处是喂给 locateupload 换上传域名。
+        // 配死 UPLOAD_HOST 时整段跳过：不调 precreate，也就一个 MD5 都不用算。
+        const host =
+          config.uploadHost ||
+          (await client.locateUpload({
+            path,
+            uploadid: (
+              await client.precreate({
+                path,
+                size: bytes.length,
+                blockList: chunkMd5s(bytes, UPLOAD_CHUNK_SIZE),
+              })
+            ).uploadid,
+          }));
         const result = await client.uploadFile({ host, path, bytes, filename: baseName(key) });
-        return { etag, size: Number(result.size) || bytes.length };
+        return { size: Number(result.size) || bytes.length };
       } catch (error) {
         // 父目录不存在：预上传会先失败。清掉目录缓存，让客户端重试时重建（下一次热路径只剩 3 个子请求）。
         if (error instanceof PanError && isNotFoundCode(error.code)) {
@@ -297,7 +286,6 @@ function toObject(key, item) {
   return {
     key,
     size: Number(item.size) || 0,
-    etag: etagOf(item),
     lastModified: secondsToMillis(item.server_mtime ?? item.mtime),
   };
 }

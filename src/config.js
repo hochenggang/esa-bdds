@@ -14,8 +14,12 @@ const DEFAULTS = {
   kvNamespace: 'abdds_kv',
   tokenKey: 'abdds-token',
   refreshAheadSeconds: 600,
-  /** 单步上传要整包读进内存；16 MB 给 CPU 与内存留了余量。 */
-  maxUploadBytes: 16 * 1024 * 1024,
+  /**
+   * 单步上传要整包读进内存；ESA 对请求体的硬上限是 4 MiB
+   * （实测 4194304 字节通过、4194305 字节直接 599 resource constraints），
+   * 所以默认值就是平台上限，别调大。
+   */
+  maxUploadBytes: 4 * 1024 * 1024,
   subrequestBudget: 4,
   downloadMode: 'auto',
   /** 百度支持 redirect_uri=oob：授权页直接显示 code，人工复制回来。 */
@@ -113,18 +117,27 @@ function resolveAppRoot(value, appName) {
 
   if (!raw) return `${base}/${DEFAULTS.rootName}`;
 
-  const resolved = trimSlash(raw.startsWith('/') ? raw : `${base}/${raw}`);
-  if (resolved !== base && !resolved.startsWith(`${base}/`)) {
+  const resolved = normalizePath(raw.startsWith('/') ? raw : `${base}/${raw}`);
+  if (!resolved || (resolved !== base && !resolved.startsWith(`${base}/`))) {
     throw new Error(
-      `PAN_APP_ROOT 只能设在 ${base} 之内（收到 ${resolved}）：应用只有 ${base}/* 的读写权限。`,
+      `PAN_APP_ROOT 只能设在 ${base} 之内（收到 ${raw}）：应用只有 ${base}/* 的读写权限。`,
     );
   }
   return resolved;
 }
 
-function trimSlash(value) {
-  const stripped = value.replace(/\/+$/, '');
-  return stripped.startsWith('/') ? stripped : `/${stripped}`;
+/**
+ * 规范化成绝对路径。`..` 一律拒绝而不是"解析掉"——
+ * `/apps/x/../y` 拼出来前缀仍然像在应用内，放过去等于越权。
+ */
+function normalizePath(value) {
+  const parts = [];
+  for (const part of String(value).split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') return null;
+    parts.push(part);
+  }
+  return parts.length ? `/${parts.join('/')}` : '/';
 }
 
 /** 缺什么一次性列出来，别让用户在 500 里猜。 */

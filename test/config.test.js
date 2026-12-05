@@ -18,7 +18,7 @@ test('PAN_APP_ROOT 写绝对路径时原样使用并去掉尾斜杠', () => {
 });
 
 test('PAN_APP_ROOT 越出 /apps/{PAN_APP_NAME} 直接报配置错误', async () => {
-  for (const root of ['/apps/other/x', '/apps', '/root']) {
+  for (const root of ['/apps/other/x', '/apps', '/root', '../other']) {
     const response = await handleRequest(new Request('https://gw.example.com/'), baseEnv({ PAN_APP_ROOT: root }));
     assert.equal(response.status, 500, root);
     assert.match(await response.text(), /PAN_APP_ROOT/);

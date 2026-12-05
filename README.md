@@ -1,6 +1,6 @@
 # s3-bdds
 
-跑在**阿里云 ESA 边缘函数**上的最小 S3 兼容网关，后端是**百度网盘**。目标只有一个：让 `aws s3 cp` / `rclone copy` 能往百度网盘备份几个配置文件。
+跑在**阿里云 ESA 边缘函数**上的最小 S3 兼容网关，后端是**百度网盘**。让 `aws s3 cp` / `rclone copy` 能直接往百度网盘传小文件——**适合小文件，单文件上限 4 MiB**，这是平台硬限制，不是可调参数，也不支持分片上传。
 
 ```
 S3 客户端 ──SigV4──▶ ESA 边缘函数 ──OAuth──▶ 百度网盘开放平台
@@ -20,6 +20,17 @@ S3 客户端 ──SigV4──▶ ESA 边缘函数 ──OAuth──▶ 百度�
 
 应用只有 `/apps/{PAN_APP_NAME}/*` 的读写权限，所以根目录越出这一层会直接报配置错误（HTTP 500 带原因），不会发出半个请求。
 
+## 单文件上限 4 MiB
+
+**这个网关只能传小文件：单次 `PUT` 的请求体不能超过 4194304 字节（4 MiB）。** 超一点都不行，而且不是网关自己拦的，是 ESA 边缘函数运行时直接掐断。
+
+- 实测边界精确到 1 字节：`4194304` 字节返回 `200`，`4194305` 字节立刻返回 `599 Error: the request has been forcibly terminated due to its violation of resource constraints!`，文件根本不会落盘，随后 `HEAD` 是 404。
+- 官方《边缘函数使用限制》表里列了 CPU 100 ms、响应时间 120 s、网关等待 10 s、代码包 4 MB、子请求 4 个，**没有请求体这一项**；控制台能调的「规格」只有 CPU 时间片（5 / 50 / 100 ms），内存固定 128 MB，也没有请求体参数。也就是说：文档没写、控制台没开关，属于运行时内部的固定缓冲上限。
+- 因此 `MAX_UPLOAD_BYTES` 默认就是 `4194304`，**调大没有任何意义**——网关放行了，平台照样掐成 599。改小也行（比如 1 MiB），但那只是让网关提前拒绝，收益是省一次白传。
+- 想传更大的文件只有换运行时（ESA 云函数 / 自建后端）或改架构，本网关不做分片：`?uploads` / `?partNumber` / `?uploadId` 一律 `501`。
+
+实用口径：**配置、脚本、文档、图片、小压缩包可以；镜像、视频、数据库备份不行。**
+
 ## 能力边界
 
 | 操作 | S3 API | 说明 |
@@ -30,7 +41,7 @@ S3 客户端 ──SigV4──▶ ESA 边缘函数 ──OAuth──▶ 百度�
 | 删桶 | `DELETE /{bucket}` | 只校验名字，**不删数据** |
 | 列对象 | `GET /{bucket}?list-type=2`（兼容 v1） | `prefix` / `delimiter` / `max-keys` / `continuation-token` |
 | 批量删除 | `POST /{bucket}?delete` | 一次最多 1000 个 key |
-| 上传 | `PUT /{bucket}/{key}` | 不分片，整包进内存，一次单步上传 |
+| 上传 | `PUT /{bucket}/{key}` | 不分片，整包进内存，一次单步上传，**请求体 ≤ 4 MiB** |
 | 下载 | `GET /{bucket}/{key}` | 默认中转字节流（200/206，支持 Range），失败才退回 302 |
 | 元信息 | `HEAD /{bucket}/{key}` | size + Last-Modified，**没有 ETag** |
 | 删除 | `DELETE /{bucket}/{key}` | 幂等，不存在也 204 |
@@ -39,7 +50,7 @@ S3 客户端 ──SigV4──▶ ESA 边缘函数 ──OAuth──▶ 百度�
 
 使用约束：
 
-- **单文件不超过 `MAX_UPLOAD_BYTES`（默认 16 MB）**，且要让客户端的分片阈值高于它，否则会撞上 501。
+- **单文件不超过 4 MiB**（原因见上一节）：`MAX_UPLOAD_BYTES` 默认 4194304，调大无效；客户端的分片阈值要设得比 4 MiB 高，否则大文件会先撞上 501。
 - 只支持 **path-style**（`https://host/{bucket}/{key}`）。自定义 endpoint 下 aws cli / rclone 默认就是 path-style；`bucket.host/key` 不解析。
 - **region 随便填**，服务端不校验（`S3_REGION` 只影响 `GetBucketLocation` 的返回）。
 - **桶名规则**：`[A-Za-z0-9][A-Za-z0-9._-]{0,62}`，不合法回 `400 InvalidBucketName`。
@@ -78,7 +89,7 @@ ESA 单次执行上限 **4 个子请求**，所以这个数字是硬约束：
 ```bash
 npm install
 npm test          # 101 passed
-npm run build     # → dist/index.js，约 41 KB
+npm run build     # → dist/index.js，约 42 KB
 ```
 
 ### 3. 建边缘函数
@@ -96,7 +107,7 @@ npm run build     # → dist/index.js，约 41 KB
 | `KV_NAMESPACE` |  | 默认 `abdds_kv` |
 | `PAN_REDIRECT_URI` |  | 默认 `oob`：百度授权页直接显示 code，人工复制，不需要公网回调 |
 | `S3_REGION` |  | 默认 `esa`，只影响 `GetBucketLocation` |
-| `MAX_UPLOAD_BYTES` |  | 默认 `16777216`（16 MB） |
+| `MAX_UPLOAD_BYTES` |  | 默认 `4194304`（4 MiB，= ESA 请求体硬上限）；调大没有意义 |
 | `DOWNLOAD_MODE` |  | `auto`（默认）/ `redirect` / `proxy` |
 | `CORS_ORIGIN` |  | 默认 `*`；填具体来源（逗号分隔）只回显命中的 Origin；`off` 关闭 |
 | `UPLOAD_HOST` |  | 写死上传域名，PUT 从 3 个子请求降到 1 个 |
@@ -168,11 +179,11 @@ $S3 s3api list-objects-v2 --bucket backup --prefix etc/
 $S3 s3 cp s3://backup/etc/nginx.conf ./restore.conf
 ```
 
-aws cli 默认 8 MB 就转分片上传（本网关不支持），调高：
+aws cli 默认 8 MB 就转分片上传（本网关不支持），调到 8 MB（高于平台的 4 MiB 上限，等于永不切片；超过 4 MiB 的文件本来也传不上去）：
 
 ```bash
-aws configure set default.s3.multipart_threshold 16MB
-aws configure set default.s3.multipart_chunksize 16MB
+aws configure set default.s3.multipart_threshold 8MB
+aws configure set default.s3.multipart_chunksize 8MB
 ```
 
 rclone（默认 200 MB 才切片，正好不用改）：
@@ -229,9 +240,9 @@ rclone copy ./conf s3-bdds:backup/etc -v
 
 ### 不分片，也不给 ETag
 
-分片上传要 5 个以上子请求，直接不做。相应地单文件限制在 `MAX_UPLOAD_BYTES`（默认 16 MB）：整包读进内存 + multipart 封装，已经贴着 100 ms CPU 与单实例内存的红线。
+分片上传要 5 个以上子请求，直接不做。相应地单文件限制在 `MAX_UPLOAD_BYTES`（默认 4 MiB）：整包读进内存 + multipart 封装，已经贴着平台请求体上限与单实例内存的红线。4 MiB 的上传实测约 10 秒（三次子请求 + 纯 JS MD5）。
 
-ETag 也不给。百度 `meta`/`list` 里的 `md5` 是**云端哈希**（形如 `4f106d8f6ub55919507bb7bcff5beb74`，不是 32 位 hex），本来不能当 ETag；要真实 MD5 就只能本地算，16 MB 就是几千万字节的纯 JS 哈希，白烧 CPU。所以：
+ETag 也不给。百度 `meta`/`list` 里的 `md5` 是**云端哈希**（形如 `4f106d8f6ub55919507bb7bcff5beb74`，不是 32 位 hex），本来不能当 ETag；要真实 MD5 就只能本地算，4 MiB 已经是几百万字节的纯 JS 哈希，白烧 CPU。所以：
 
 - `PUT` / `HEAD` / `GET` / `LIST` 都不返回 ETag，`meta` 也不再要 `blocks=1`；
 - 唯一还算 MD5 的地方是 `precreate` 的 `block_list`——百度**不接受空数组**（实测 `[]` 就是 `errno 2` 参数错误），只能如实给各 4 MB 片的 MD5；`content-md5` 已不传；

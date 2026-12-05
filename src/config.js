@@ -6,8 +6,11 @@
 
 const DEFAULTS = {
   region: 'esa',
-  appName: 'abdds',
+  appName: 's3-bdds',
+  /** 根目录默认放在应用目录下的一层，和别的工具隔开。 */
+  rootName: 's3-bdds',
   scope: 'basic,netdisk',
+  /** KV 名字保持 abdds_*：线上已经按这个建了空间、存了 token，改名等于要重新授权。 */
   kvNamespace: 'abdds_kv',
   tokenKey: 'abdds-token',
   refreshAheadSeconds: 600,
@@ -18,10 +21,13 @@ const DEFAULTS = {
   /** 百度支持 redirect_uri=oob：授权页直接显示 code，人工复制回来。 */
   redirectUri: 'oob',
   presignMaxExpires: 604800,
-  /** 自检/探测页默认关闭：它们能读元信息、甚至直接把文件下载下来。 */
-  debugMode: false,
   /** 浏览器直连（预签名 URL、网页上传）要跨域；`*` 表示不限来源。 */
   corsOrigin: '*',
+  /**
+   * 保活阈值：`/-/status` 被 cron 定时打时，剩余寿命低于这个天数就顺手刷新。
+   * 7 天足够吸收"每 4 小时一次"的抖动，也不会频繁轮换 refresh_token。
+   */
+  keepaliveDays: 7,
 };
 
 const ALIASES = {
@@ -34,14 +40,12 @@ const ALIASES = {
   clientSecret: ['PAN_CLIENT_SECRET'],
   redirectUri: ['PAN_REDIRECT_URI'],
   kvNamespace: ['KV_NAMESPACE', 'ESA_KV_NAMESPACE'],
-  adminToken: ['ADMIN_TOKEN'],
   maxUploadBytes: ['MAX_UPLOAD_BYTES'],
   uploadHost: ['UPLOAD_HOST'],
   downloadMode: ['DOWNLOAD_MODE'],
   subrequestBudget: ['SUBREQUEST_BUDGET'],
-  buckets: ['BUCKETS'],
-  debugMode: ['DEBUG_MODE', 'DEBUG'],
   corsOrigin: ['CORS_ORIGIN', 'CORS_ALLOW_ORIGIN'],
+  keepaliveDays: ['KEEPALIVE_DAYS'],
   quiet: ['QUIET'],
 };
 
@@ -66,27 +70,16 @@ function toCorsOrigin(value) {
   return /^(off|none|disabled|0)$/i.test(text) ? '' : text;
 }
 
-/** 认 1/true/on/yes/enabled，其余一律当关闭 —— 安全开关宁可少开。 */
-function toBool(value, fallback = false) {
-  if (value === undefined || value === null || String(value).trim() === '') return fallback;
-  return /^(1|true|on|yes|enabled)$/i.test(String(value).trim());
-}
-
 export function loadConfig(env = {}) {
   const appName = pick(env, 'appName', DEFAULTS.appName);
-  const buckets = pick(env, 'buckets', appName)
-    .split(',')
-    .map((item) => item.trim())
-    .filter(Boolean);
 
   return {
     accessKeyId: pick(env, 'accessKeyId', ''),
     secretAccessKey: pick(env, 'secretAccessKey', ''),
     region: pick(env, 'region', DEFAULTS.region),
-    buckets,
 
     appName,
-    appRoot: trimSlash(pick(env, 'appRoot', `/apps/${appName}`)),
+    appRoot: resolveAppRoot(pick(env, 'appRoot', ''), appName),
     clientId: pick(env, 'clientId', ''),
     clientSecret: pick(env, 'clientSecret', ''),
     redirectUri: pick(env, 'redirectUri', DEFAULTS.redirectUri),
@@ -96,16 +89,37 @@ export function loadConfig(env = {}) {
     tokenKey: DEFAULTS.tokenKey,
     refreshAheadSeconds: toInt(pick(env, 'refreshAheadSeconds'), DEFAULTS.refreshAheadSeconds),
 
-    adminToken: pick(env, 'adminToken', ''),
     maxUploadBytes: toInt(pick(env, 'maxUploadBytes'), DEFAULTS.maxUploadBytes),
     subrequestBudget: toInt(pick(env, 'subrequestBudget'), DEFAULTS.subrequestBudget),
     uploadHost: pick(env, 'uploadHost', ''),
     downloadMode: pick(env, 'downloadMode', DEFAULTS.downloadMode),
     presignMaxExpires: DEFAULTS.presignMaxExpires,
-    debugMode: toBool(pick(env, 'debugMode', ''), DEFAULTS.debugMode),
     corsOrigin: toCorsOrigin(pick(env, 'corsOrigin', DEFAULTS.corsOrigin)),
+    keepaliveSeconds: toInt(pick(env, 'keepaliveDays'), DEFAULTS.keepaliveDays) * 86400,
     quiet: pick(env, 'quiet', '') === '1',
   };
+}
+
+/**
+ * 根目录只能在 `/apps/{PAN_APP_NAME}` 之内——应用被授予的就是这一层。
+ *
+ * - 不配：`/apps/{appName}/s3-bdds`
+ * - 配相对名（`demo`）：`/apps/{appName}/demo`
+ * - 配绝对路径：原样使用，但必须落在 `/apps/{appName}` 里，否则直接报配置错误
+ */
+function resolveAppRoot(value, appName) {
+  const base = `/apps/${appName}`;
+  const raw = String(value ?? '').trim();
+
+  if (!raw) return `${base}/${DEFAULTS.rootName}`;
+
+  const resolved = trimSlash(raw.startsWith('/') ? raw : `${base}/${raw}`);
+  if (resolved !== base && !resolved.startsWith(`${base}/`)) {
+    throw new Error(
+      `PAN_APP_ROOT 只能设在 ${base} 之内（收到 ${resolved}）：应用只有 ${base}/* 的读写权限。`,
+    );
+  }
+  return resolved;
 }
 
 function trimSlash(value) {

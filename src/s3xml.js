@@ -33,12 +33,18 @@ export function errorXml(error, requestId) {
   );
 }
 
+/**
+ * 桶列表。`createdAt` 是网盘目录的 server_ctime（Unix 秒），拿不到时回 1970 表示未知，
+ * 不要用"现在"顶替——那会让客户端以为桶是刚建的。
+ *
+ * @param {Array<{name:string, createdAt:number|null}>} buckets
+ */
 export function listBucketsXml(buckets, ownerId) {
   const items = buckets
     .map(
-      (name) =>
-        `<Bucket><Name>${escapeXml(name)}</Name>` +
-        `<CreationDate>${new Date(0).toISOString()}</CreationDate></Bucket>`,
+      (bucket) =>
+        `<Bucket><Name>${escapeXml(bucket.name)}</Name>` +
+        `<CreationDate>${isoSeconds(bucket.createdAt)}</CreationDate></Bucket>`,
     )
     .join('');
   return (
@@ -91,16 +97,17 @@ export function listObjectsXml(params) {
     (params.delimiter ? `<Delimiter>${escapeXml(params.delimiter)}</Delimiter>` : '') +
     `<IsTruncated>${params.truncated ? 'true' : 'false'}</IsTruncated>`;
 
-  const tail = params.v2
-    ? (params.truncated && params.nextToken
-        ? `<NextContinuationToken>${escapeXml(params.nextToken)}</NextContinuationToken>`
-        : '') +
-      `<KeyCount>${params.contents.length + params.commonPrefixes.length}</KeyCount>`
-    : params.truncated && params.marker
-      ? `<NextMarker>${escapeXml(params.marker)}</NextMarker>`
-      : '';
+  return `${head}${contents}${prefixes}${listTail(params)}</ListBucketResult>`;
+}
 
-  return `${head}${contents}${prefixes}${tail}</ListBucketResult>`;
+/** v2 用 NextContinuationToken + KeyCount；v1 用 NextMarker。 */
+function listTail({ v2, truncated, nextToken, marker, contents, commonPrefixes }) {
+  if (v2) {
+    const next =
+      truncated && nextToken ? `<NextContinuationToken>${escapeXml(nextToken)}</NextContinuationToken>` : '';
+    return `${next}<KeyCount>${contents.length + commonPrefixes.length}</KeyCount>`;
+  }
+  return truncated && marker ? `<NextMarker>${escapeXml(marker)}</NextMarker>` : '';
 }
 
 export function deleteResultXml(results) {
@@ -130,6 +137,12 @@ export function parseDeleteKeys(xml) {
     keys.push(unescapeXml(match[1]));
   }
   return keys;
+}
+
+/** Unix 秒 → S3 的 ISO8601；null 表示网盘没给时间，回 1970 表示未知。 */
+function isoSeconds(seconds) {
+  const value = Number(seconds);
+  return new Date(value > 0 ? value * 1000 : 0).toISOString();
 }
 
 function unescapeXml(value) {

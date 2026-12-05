@@ -5,6 +5,8 @@
  * 且请求头签名已经覆盖了发起方身份。这个取舍在 README 里写明。
  */
 
+import { concatBytes } from './util.js';
+
 const CR = 13;
 const LF = 10;
 
@@ -22,7 +24,6 @@ export function isAwsChunked(contentSha256) {
 export function decodeAwsChunked(payload) {
   const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
   const chunks = [];
-  let total = 0;
   let offset = 0;
 
   for (;;) {
@@ -42,7 +43,7 @@ export function decodeAwsChunked(payload) {
 
     if (size === 0) {
       // 后面是可选的 trailer，直接忽略。
-      return concat(chunks, total);
+      return concatBytes(...chunks);
     }
 
     if (offset + size > bytes.length) {
@@ -50,17 +51,6 @@ export function decodeAwsChunked(payload) {
     }
 
     chunks.push(bytes.subarray(offset, offset + size));
-    total += size;
     offset += size + 2; // 跳过块尾 CRLF
   }
-}
-
-function concat(chunks, total) {
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return out;
 }

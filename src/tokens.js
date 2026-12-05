@@ -9,7 +9,7 @@
  * 因此策略是"只在临近过期时刷新 + 刷新失败就重读 KV 判断是不是别人刚轮换过"。
  */
 
-import { describeError, errors } from './errors.js';
+import { describeError, errors, S3Error } from './errors.js';
 import { sleep } from './util.js';
 
 const TOKEN_ENDPOINT = 'https://openapi.baidu.com/oauth/2.0/token';
@@ -135,6 +135,35 @@ export class TokenStore {
     return stored;
   }
 
+  /**
+   * 保活：剩余寿命低于阈值就主动续一次。
+   *
+   * `ensure()` 只在剩 10 分钟时才刷新，而 cron 每 4 小时才来一次，
+   * 撞不进这个窗口。所以状态口用更宽的阈值（默认 7 天）：
+   * 每 4 小时打一次 `/-/status`，最多到"还剩 6 天 20 小时"就会换新 token。
+   *
+   * 不抛错：刷新失败时把旧 token 与原因一起返回，让状态页还能照常回答。
+   * 返回 null 表示 KV 里压根没有 token。
+   */
+  async keepalive(minRemainingSeconds = 7 * 24 * 3600) {
+    const stored = await this.read();
+    if (!stored) return null;
+
+    const nowSeconds = Math.floor(this.#now() / 1000);
+    const remaining = stored.expires_at - nowSeconds;
+    if (remaining >= minRemainingSeconds) {
+      this.#cache = stored;
+      return { token: stored, refreshed: false, remaining };
+    }
+
+    try {
+      const token = await this.#refresh(stored);
+      return { token, refreshed: true, remaining: token.expires_at - nowSeconds };
+    } catch (error) {
+      return { token: stored, refreshed: false, remaining, error: describeError(error) };
+    }
+  }
+
   /** 上游明确说 token 失效时调用：无论是否临近过期都换一次。 */
   async forceRefresh() {
     const stored = await this.read();
@@ -178,7 +207,11 @@ export class TokenStore {
     });
     const data = await this.#postToken(query.toString());
     if (!data || data.error) {
-      throw errors.accessDenied(`Baidu OAuth failed: ${data?.error_description ?? data?.error ?? 'unknown error'}`);
+      // 带上百度的 error 码：授权页据此判断"code 过期/用过"，好顺手清掉 KV 残渣。
+      const reason = data?.error_description ?? data?.error ?? 'unknown error';
+      throw new S3Error('AccessDenied', `Baidu OAuth failed: ${reason}`, 400, {
+        oauthError: data?.error ?? 'unknown',
+      });
     }
     return this.write(this.#toToken(data, null));
   }

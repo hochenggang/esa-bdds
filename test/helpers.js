@@ -161,9 +161,12 @@ export function seedToken(expiresIn = 3600) {
   );
 }
 
+/** 假目录的创建时间，固定值方便断言：2025-01-01T00:00:00.000Z。 */
+export const DIR_CTIME = 1735689600;
+
 /** 一个够用的百度网盘假服务：内存目录树 + token 端点。 */
 export function createPanServer() {
-  const root = '/apps/abdds';
+  const root = '/apps/abdds/s3-bdds';
   const state = {
     dirs: new Set([root, `${root}/backup`]),
     files: new Map(), // path -> { size, md5, mtime }
@@ -171,6 +174,7 @@ export function createPanServer() {
     deleted: [],
     calls: [],
     refreshCount: 0,
+    omitDirCtime: false,
   };
 
   async function readParams(url, init) {
@@ -194,7 +198,12 @@ export function createPanServer() {
     const out = [];
     for (const path of state.dirs) {
       if (path.startsWith(prefix) && !path.slice(prefix.length).includes('/')) {
-        out.push({ isdir: 1, path, server_filename: path.slice(prefix.length) });
+        out.push({
+          isdir: 1,
+          path,
+          server_filename: path.slice(prefix.length),
+          server_ctime: state.omitDirCtime ? undefined : DIR_CTIME,
+        });
       }
     }
     for (const [path, meta] of state.files) {
@@ -221,6 +230,9 @@ export function createPanServer() {
           expires_in: 2592000,
           scope: 'basic,netdisk',
         });
+      }
+      if (params.code === 'expired-code') {
+        return json({ error: 'invalid_grant', error_description: 'Authorization code has been expired' });
       }
       return json({ access_token: 'at-code', refresh_token: 'rt-code', expires_in: 2592000 });
     }
@@ -258,7 +270,10 @@ export function createPanServer() {
       }
 
       case 'create': {
-        if (state.dirs.has(params.path)) return json({ errno: -8 });
+        // 线上实测：目录已存在回 errno 102，不是文档里的 -8。
+        if (state.dirs.has(params.path)) return json({ errno: 102, errmsg: 'file already exists' });
+        const parent = params.path.slice(0, params.path.lastIndexOf('/'));
+        if (parent && !state.dirs.has(parent)) return json({ errno: -9, errmsg: 'parent not exist' });
         state.dirs.add(params.path);
         return json({ errno: 0, path: params.path, isdir: 1 });
       }
@@ -292,6 +307,7 @@ export function createPanServer() {
 
       case 'list': {
         const dir = params.dir;
+        if (!state.dirs.has(dir)) return json({ errno: -9, errmsg: 'file not exist' });
         const items = childrenOf(dir);
         const start = Number(params.start ?? 0);
         const limit = Number(params.limit ?? 1000);
@@ -300,6 +316,7 @@ export function createPanServer() {
 
       case 'listall': {
         const base = params.path;
+        if (!state.dirs.has(base)) return json({ errno: -9, errmsg: 'file not exist' });
         const items = [];
         for (const [path, meta] of state.files) {
           if (path.startsWith(`${base}/`)) {

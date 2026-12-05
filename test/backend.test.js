@@ -122,8 +122,21 @@ function uploadStub(payload, log) {
   };
 }
 
+test('mkdir 已存在（errno 102）不报错', async () => {
+  const { backend } = setup(() => jsonResponse({ errno: 102, errmsg: 'file already exists' }));
+  await backend.createBucket('backup');
+});
+
+test('list 遇到百度 HTTP 400（目录不存在）→ NoSuchBucket 404', async () => {
+  const { backend } = setup(() => new Response('', { status: 400 }));
+  await assert.rejects(
+    () => backend.list({ bucket: 'ghost' }),
+    (error) => error.code === 'NoSuchBucket' && error.status === 404,
+  );
+});
+
 test('PUT 只算 block_list 的分片 MD5，不再算整文件 content-md5', async () => {
-  const payload = new TextEncoder().encode('hello from abdds-s3\n');
+  const payload = new TextEncoder().encode('hello from s3-bdds\n');
   const bodies = [];
   const { backend, calls } = setup((url, init) => {
     if (url.includes('method=precreate')) bodies.push(String(init.body));

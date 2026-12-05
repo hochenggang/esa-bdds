@@ -12,6 +12,7 @@ import { decodeAwsChunked, isAwsChunked } from './aws-chunked.js';
 import { errors, S3Error, toS3Error } from './errors.js';
 import { PanError } from './pan.js';
 import { verifyPayloadHash, verifyRequest } from './sigv4.js';
+import { randomHex } from './util.js';
 import {
   deleteResultXml,
   errorXml,
@@ -58,7 +59,8 @@ export async function handleS3(request, ctx) {
       assertOnly(url.searchParams, new Set());
       const auth = await authenticate(request, ctx);
       if (request.method !== 'GET') throw errors.methodNotAllowed(request.method, 'SERVICE');
-      return xmlResponse(listBucketsXml(ctx.config.buckets, auth.accessKeyId), 200, {
+      const buckets = await ctx.backend.listBuckets();
+      return xmlResponse(listBucketsXml(buckets, auth.accessKeyId), 200, {
         'x-amz-request-id': requestId,
       });
     }
@@ -349,9 +351,5 @@ function mapError(error) {
 }
 
 function randomId() {
-  const bytes = new Uint8Array(8);
-  crypto.getRandomValues(bytes);
-  let out = '';
-  for (let i = 0; i < bytes.length; i += 1) out += bytes[i].toString(16).padStart(2, '0');
-  return out.toUpperCase();
+  return randomHex(8).toUpperCase();
 }

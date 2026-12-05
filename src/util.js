@@ -6,14 +6,9 @@
  */
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 
 export function utf8(text) {
   return encoder.encode(text);
-}
-
-export function text(bytes) {
-  return decoder.decode(bytes);
 }
 
 export function hex(bytes) {
@@ -24,13 +19,9 @@ export function hex(bytes) {
   return out;
 }
 
-export function fromHex(value) {
-  const clean = value.length % 2 ? `0${value}` : value;
-  const out = new Uint8Array(clean.length / 2);
-  for (let i = 0; i < out.length; i += 1) {
-    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
+/** 随机字节的十六进制串：请求 ID、multipart boundary 都用它。 */
+export function randomHex(byteLength) {
+  return hex(crypto.getRandomValues(new Uint8Array(byteLength)));
 }
 
 export function concatBytes(...chunks) {
@@ -87,26 +78,6 @@ export function uriEncode(value) {
   );
 }
 
-export function base64UrlEncode(value) {
-  const bytes = typeof value === 'string' ? utf8(value) : value;
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-export function base64UrlDecode(value) {
-  const padded = value.replace(/-/g, '+').replace(/_/g, '/');
-  const binary = atob(padded + '='.repeat((4 - (padded.length % 4)) % 4));
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
-
 export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/** 秒级时间戳，便于 token 过期比较。 */
-export function unixSeconds(now = Date.now()) {
-  return Math.floor(now / 1000);
 }

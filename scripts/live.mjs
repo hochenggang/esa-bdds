@@ -33,6 +33,7 @@ const ENDPOINT = (process.env.ENDPOINT ?? '').replace(/\/+$/, '');
 const AK = process.env.S3_AK;
 const SK = process.env.S3_SK;
 const REGION = process.env.REGION ?? 'esa';
+const DELAY_MS = Number(process.env.LIVE_DELAY_MS ?? 400);
 
 if (!ENDPOINT || !AK || !SK) {
   console.error('需要 ENDPOINT / S3_AK / S3_SK');
@@ -94,6 +95,9 @@ async function signedRequest({ method, path, query = {}, body, signRegion = REGI
   const target = new URL(`${url.origin}${path}`);
   for (const [key, value] of Object.entries(query)) target.searchParams.set(key, String(value));
 
+  // 线上挂了 WAF，短时间几十个请求会被判成刷接口（429 / 直接 block）；默认拉开 400ms
+  if (DELAY_MS) await new Promise((resolve) => setTimeout(resolve, DELAY_MS));
+
   return fetch(target, { method, headers, body: payload.length ? payload : undefined, redirect: 'manual' });
 }
 
@@ -125,7 +129,16 @@ if (response.status !== 200) {
   }
   process.exit(1);
 }
-ok('ListBuckets', `req=${requestId} ${body.match(/<Name>(.*?)<\/Name>/)?.[1] ?? ''}`);
+const listed = [...body.matchAll(/<Name>(.*?)<\/Name>/g)].map((m) => m[1]);
+ok('ListBuckets', `req=${requestId} ${listed.length} 个：${listed.join(', ') || '（空）'}`);
+
+// 桶的 CreationDate 来自网盘目录的 server_ctime；1970 说明网盘没给时间
+const createdAt = /<CreationDate>(.*?)<\/CreationDate>/.exec(body)?.[1] ?? '';
+console.log(
+  createdAt.startsWith('1970')
+    ? '  CreationDate 是 1970：网盘没回 server_ctime，按"未知"处理。'
+    : `  CreationDate = ${createdAt}`,
+);
 
 const bucket = /<Name>(.*?)<\/Name>/.exec(body)?.[1];
 if (!bucket) {
@@ -141,7 +154,7 @@ else bad('HeadBucket', `HTTP ${response.status}`);
 // 3. PutObject
 // 不做 MD5，所以没有 ETag 可校验；只要求 200 且 HEAD 回的大小一致。
 const key = `probe/hello-${Date.now()}.txt`;
-const payload = new TextEncoder().encode('hello from abdds-s3\n');
+const payload = new TextEncoder().encode('hello from s3-bdds\n');
 
 response = await signedRequest({ method: 'PUT', path: `/${bucket}/${key}`, body: payload });
 body = await response.text();
@@ -164,7 +177,7 @@ response = await signedRequest({ method: 'GET', path: `/${bucket}/${key}` });
 const location = response.headers.get('location') ?? '';
 if (response.status === 200) {
   const downloaded = await response.text();
-  downloaded === 'hello from abdds-s3\n'
+  downloaded === 'hello from s3-bdds\n'
     ? ok('GetObject', `200 中转，内容 ${downloaded.length} 字节，校验一致`)
     : bad('GetObject', `200 但内容不符：${JSON.stringify(downloaded.slice(0, 80))}`);
 } else if (response.status === 302 && location) {
@@ -178,7 +191,7 @@ if (response.status === 200) {
 if (location) {
   const download = await fetch(location, { headers: { 'user-agent': 'pan.baidu.com' } });
   const downloaded = await download.text();
-  if (download.status === 200 && downloaded === 'hello from abdds-s3\n') {
+  if (download.status === 200 && downloaded === 'hello from s3-bdds\n') {
     ok('Download', `跟随 302 取回 ${downloaded.length} 字节`);
   } else {
     bad('Download', `HTTP ${download.status} body=${downloaded.slice(0, 160)}`);
@@ -193,7 +206,9 @@ response = await signedRequest({
 });
 body = await response.text();
 if (response.status === 200 && body.includes(key)) {
-  ok('ListObjectsV2', body.match(/<KeyCount>(\d+)<\/KeyCount>/)?.[1] + ' 个 key');
+  const count = body.match(/<KeyCount>(\d+)<\/KeyCount>/)?.[1] ?? '?';
+  const keys = [...body.matchAll(/<Key>(.*?)<\/Key>/g)].map((m) => m[1]);
+  ok('ListObjectsV2', `${count} 个 key：${keys.join(', ')}`);
 } else {
   bad('ListObjectsV2', `HTTP ${response.status} ${body.slice(0, 300)}`);
 }
@@ -209,7 +224,7 @@ body.includes('<Prefix>probe/</Prefix>')
   ? ok('Delimiter', 'probe/ 折叠为 CommonPrefix')
   : bad('Delimiter', body.slice(0, 300));
 
-// 9. DeleteObject（KEEP=1 时保留对象，方便用 /-/debug/pan 复查）
+// 9. DeleteObject（KEEP=1 时保留对象，方便手工 GET 复查）
 if (process.env.KEEP) {
   console.log(`  ..   保留对象：${key}（KEEP=1，跳过删除）`);
 } else {
@@ -302,6 +317,28 @@ const presignedUrl = `${url.origin}/${bucket}/${presignKey}?${new URLSearchParam
     ? ok('中文 key 往返', name)
     : bad('中文 key 往返', `PUT=${put.status} GET=${get.status} body=${got.slice(0, 60)}`);
   await signedRequest({ method: 'DELETE', path: `/${bucket}/${encoded}` });
+}
+
+// 17. 建桶 / 列桶 / 删桶：桶 = appRoot 下的真实目录，新建的必须出现在 ListBuckets 里
+{
+  // 固定名字：删桶不删目录，用时间戳会每次留一堆空目录
+  const names = ['probe-live-a', 'probe-live-b'];
+
+  for (const name of names) {
+    const first = await signedRequest({ method: 'PUT', path: `/${name}` });
+    const again = await signedRequest({ method: 'PUT', path: `/${name}` });
+    first.status === 200 && again.status === 200
+      ? ok('建桶', `${name}，重复建也成功`)
+      : bad('建桶', `${name} 首次=${first.status} 重复=${again.status} ${(await first.text()).slice(0, 200)}`);
+  }
+
+  const xml = await (await signedRequest({ method: 'GET', path: '/' })).text();
+  const missing = names.filter((name) => !xml.includes(`<Name>${name}</Name>`));
+  missing.length === 0
+    ? ok('ListBuckets 含新建桶', names.join('、'))
+    : bad('ListBuckets 含新建桶', `缺 ${missing.join('、')}；${xml.slice(0, 300)}`);
+
+  for (const name of names) await signedRequest({ method: 'DELETE', path: `/${name}` });
 }
 
 console.log(`\n${failures === 0 ? '全部通过' : `${failures} 项失败`}\n`);

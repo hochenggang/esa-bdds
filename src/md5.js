@@ -1,8 +1,8 @@
 /**
  * 纯 JS MD5。
  *
- * 为什么不用库：WebCrypto 没有 MD5，而百度 precreate 的 block_list 与 S3 的 ETag
- * 都要 32 位小写 MD5。这里只依赖 Uint8Array，边缘函数里可直接跑。
+ * 为什么不用库：WebCrypto 没有 MD5，而百度 precreate 的 block_list 必须给
+ * 32 位小写 MD5。这里只依赖 Uint8Array，边缘函数里可直接跑。
  */
 
 const STATE_INIT = [1732584193, -271733879, -1732584194, 271733878];

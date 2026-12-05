@@ -3,19 +3,20 @@
  */
 
 import { errors } from './errors.js';
-import { concatBytes, utf8 } from './util.js';
+import { concatBytes, randomHex, utf8 } from './util.js';
 
 const PAN_HOST = 'https://pan.baidu.com';
 const PCS_HOST = 'https://d.pcs.baidu.com';
 const APP_ID = '250528';
 const UA = 'pan.baidu.com';
-const PART_SIZE = 4 * 1024 * 1024;
 const AUTH_ERRORS = new Set([111, -6, 31045, 20017]);
-const ALREADY_EXISTS = new Set([-8, 31061]);
+/** 已存在：`-8` / `102`（实测 mkdir 已存在目录回 102）/ `31061`。 */
+const ALREADY_EXISTS = new Set([-8, 102, 31061]);
 /** doc.md：`-3` / `-9` / `31066` / `31190` 表示"文件不存在"；裸 404 也是。 */
 const NOT_FOUND = new Set([-3, -9, 31066, 31190, 404]);
 
-export const UPLOAD_CHUNK_SIZE = PART_SIZE;
+/** 上传分片大小，同时是 block_list 的切分单位。 */
+export const UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024;
 
 export function isNotFoundCode(code) {
   return NOT_FOUND.has(code);
@@ -47,10 +48,6 @@ export class PanClient {
     this.#budget = budget;
   }
 
-  get used() {
-    return this.#budget.used;
-  }
-
   /** ---- 目录 / 元信息 ---- */
 
   async mkdir(path) {
@@ -68,6 +65,7 @@ export class PanClient {
     }
   }
 
+  /** 不存在 → 返回 null，让 S3 层给 404；权限类（-7）继续抛。 */
   async meta({ path, withDlink = false }) {
     const extra = {
       dlink: withDlink ? 1 : 0,
@@ -75,26 +73,19 @@ export class PanClient {
       web: withDlink ? 1 : 0,
     };
     try {
-      return await this.metaRaw({ path, extra });
+      const data = await this.#call((token) =>
+        this.#json(`${PAN_HOST}/rest/2.0/xpan/file`, {
+          method: 'meta',
+          access_token: token,
+          path,
+          ...extra,
+        }),
+      );
+      return data.list?.[0] ?? data.info ?? null;
     } catch (error) {
-      // 不存在 → 让 S3 层给 404，而不是 500。权限类（-7）继续抛。
       if (error instanceof PanError && NOT_FOUND.has(error.code)) return null;
       throw error;
     }
-  }
-
-  /** 原样调 `method=meta`，参数由调用方给（自检页要用它试各种组合）。 */
-  async metaRaw({ path, extra = {} }) {
-    const data = await this.#call((token) =>
-      this.#json(`${PAN_HOST}/rest/2.0/xpan/file`, {
-        method: 'meta',
-        access_token: token,
-        path,
-        ...extra,
-      }),
-    );
-    const item = data.list?.[0] ?? data.info ?? null;
-    return item;
   }
 
   async list({ dir, start = 0, limit = 1000 }) {
@@ -207,18 +198,10 @@ export class PanClient {
   }
 
   #json(url, query, form) {
-    const search = new URLSearchParams();
-    for (const [key, value] of Object.entries(query)) {
-      if (value !== undefined && value !== null) search.set(key, String(value));
-    }
-    const target = `${url}?${search}`;
+    const target = `${url}?${toSearchParams(query)}`;
     const init = { method: form ? 'POST' : 'GET' };
     if (form) {
-      const body = new URLSearchParams();
-      for (const [key, value] of Object.entries(form)) {
-        if (value !== undefined && value !== null) body.set(key, String(value));
-      }
-      init.body = body;
+      init.body = toSearchParams(form);
       init.headers = { 'content-type': 'application/x-www-form-urlencoded' };
     }
     return this.#request(target, init).then((data) => this.#assertOk(data));
@@ -265,6 +248,14 @@ export class PanClient {
   }
 }
 
+function toSearchParams(source) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(source)) {
+    if (value !== undefined && value !== null) params.set(key, String(value));
+  }
+  return params;
+}
+
 function pickServer(list) {
   if (!Array.isArray(list)) return '';
   const https = list.find((item) => String(item?.server ?? '').startsWith('https://'));
@@ -280,12 +271,4 @@ function buildMultipart(bytes, filename, boundary) {
   );
   const tail = utf8(`\r\n--${boundary}--\r\n`);
   return concatBytes(head, bytes, tail);
-}
-
-function randomHex(length) {
-  const bytes = new Uint8Array(length);
-  crypto.getRandomValues(bytes);
-  let out = '';
-  for (let i = 0; i < bytes.length; i += 1) out += bytes[i].toString(16).padStart(2, '0');
-  return out;
 }

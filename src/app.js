@@ -9,10 +9,16 @@ import { handleS3 } from './s3.js';
 import { TokenStore } from './tokens.js';
 
 export async function handleRequest(request, bindings = {}) {
-  const config = loadConfig(bindings);
   const url = new URL(request.url);
 
   if (url.pathname === '/favicon.ico') return new Response(null, { status: 404 });
+
+  let config;
+  try {
+    config = loadConfig(bindings);
+  } catch (error) {
+    return plain(`配置错误：${error.message}`, 500);
+  }
 
   const missing = missingConfig(config);
   if (missing.length) {
@@ -44,10 +50,9 @@ export async function handleRequest(request, bindings = {}) {
 export function createRuntime(config) {
   const kv = openKv(config);
   const tokens = new TokenStore({ kv, config });
-  const budget = createBudget(config.subrequestBudget);
-  const client = new PanClient({ tokens, config, budget });
+  const client = new PanClient({ tokens, config, budget: createBudget(config.subrequestBudget) });
   const backend = createBackend({ config, client, tokens });
-  return { config, kv, tokens, backend, client, budget };
+  return { config, tokens, backend };
 }
 
 function plain(message, status) {

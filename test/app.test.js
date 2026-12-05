@@ -29,6 +29,27 @@ test('GET / 列出桶', async () => {
   assert.match(body, /<Name>backup<\/Name>/);
 });
 
+test('ListBuckets 列的是 appRoot 下的真实目录，不是配置', async () => {
+  const pan = setup();
+  await call(pan, { method: 'PUT', path: '/archive' });
+
+  const body = await (await call(pan, { method: 'GET', path: '/' })).text();
+  assert.match(body, /<Name>backup<\/Name>/);
+  assert.match(body, /<Name>archive<\/Name>/);
+  // 时间取网盘目录的 server_ctime，不是写死的 1970
+  assert.equal(body.match(/<CreationDate>/g).length, 2);
+  assert.match(body, /<CreationDate>2025-01-01T00:00:00\.000Z<\/CreationDate>/);
+  assert.doesNotMatch(body, /1970-01-01/);
+});
+
+test('网盘没给目录创建时间时，CreationDate 回 1970 表示未知', async () => {
+  const pan = setup();
+  pan.state.omitDirCtime = true;
+
+  const body = await (await call(pan, { method: 'GET', path: '/' })).text();
+  assert.match(body, /<CreationDate>1970-01-01T00:00:00\.000Z<\/CreationDate>/);
+});
+
 test('PUT 对象：自动建父目录 + 单步上传', async () => {
   const pan = setup();
   const body = new TextEncoder().encode('server { listen 80; }\n');
@@ -37,10 +58,10 @@ test('PUT 对象：自动建父目录 + 单步上传', async () => {
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('etag'), null, '不算 MD5，也就没有 ETag');
 
-  const stored = pan.state.files.get('/apps/abdds/backup/etc/nginx.conf');
+  const stored = pan.state.files.get('/apps/abdds/s3-bdds/backup/etc/nginx.conf');
   assert.ok(stored, '文件应落在百度网盘路径下');
   assert.equal(stored.size, body.length);
-  assert.equal(pan.state.dirs.has('/apps/abdds/backup/etc'), true);
+  assert.equal(pan.state.dirs.has('/apps/abdds/s3-bdds/backup/etc'), true);
 });
 
 test('同一目录第二次写入复用目录缓存，子请求降到 3 个', async () => {
@@ -136,7 +157,7 @@ test('DeleteObjects 一次删除多个 key', async () => {
 
   assert.equal(response.status, 200);
   assert.match(body, /<Deleted><Key>a\.txt<\/Key><\/Deleted>/);
-  assert.equal(pan.state.files.has('/apps/abdds/backup/a.txt'), false);
+  assert.equal(pan.state.files.has('/apps/abdds/s3-bdds/backup/a.txt'), false);
 });
 
 test('DELETE 对象是幂等的：不存在也返回 204', async () => {
@@ -162,26 +183,53 @@ test('未授权时返回 503 并指向 /-/auth', async () => {
   assert.match(body, /\/-\/auth/);
 });
 
-test('未知桶 404，缺 key 404', async () => {
+test('没建过的桶：List 404 NoSuchBucket，缺 key 404 NoSuchKey', async () => {
   setup();
   const unknownBucket = await call(null, { method: 'GET', path: '/nope', query: { 'list-type': '2' } });
   assert.equal(unknownBucket.status, 404);
+  assert.match(await unknownBucket.text(), /NoSuchBucket/);
 
   const missing = await call(null, { method: 'GET', path: '/backup/ghost.conf' });
   assert.equal(missing.status, 404);
   assert.match(await missing.text(), /NoSuchKey/);
 });
 
-test('CreateBucket / HeadBucket', async () => {
+test('CreateBucket 不再要求预先声明：任意合法名字都能建', async () => {
   const pan = setup();
+  const create = await call(pan, { method: 'PUT', path: '/archive' });
+  assert.equal(create.status, 200);
+  assert.equal(pan.state.dirs.has('/apps/abdds/s3-bdds/archive'), true);
+
+  assert.equal((await call(pan, { method: 'HEAD', path: '/archive' })).status, 200);
+  assert.equal((await call(pan, { method: 'GET', path: '/archive', query: { 'list-type': '2' } })).status, 200);
+
+  // 建过的桶可以直接写，父目录也自动补齐
+  const put = await call(pan, { method: 'PUT', path: '/archive/etc/a.conf', body: new TextEncoder().encode('a') });
+  assert.equal(put.status, 200);
+});
+
+test('根目录还没建时建桶会补出应用目录与根目录', async () => {
+  const pan = setup();
+  // 真实账号里 /apps 与应用目录一定在，缺的是我们自己那层根目录
+  pan.state.dirs.add('/apps');
+  pan.state.dirs.add('/apps/abdds');
+  pan.state.dirs.delete('/apps/abdds/s3-bdds');
+  pan.state.dirs.delete('/apps/abdds/s3-bdds/backup');
+
   const create = await call(pan, { method: 'PUT', path: '/backup' });
   assert.equal(create.status, 200);
+  assert.equal(pan.state.dirs.has('/apps/abdds/s3-bdds'), true);
+  assert.equal(pan.state.dirs.has('/apps/abdds/s3-bdds/backup'), true);
+});
 
-  const head = await call(pan, { method: 'HEAD', path: '/backup' });
-  assert.equal(head.status, 200);
+test('没建的桶 HeadBucket 404；非法桶名 400', async () => {
+  const pan = setup();
+  assert.equal((await call(pan, { method: 'HEAD', path: '/ghost' })).status, 404);
+  assert.equal((await call(pan, { method: 'HEAD', path: '/backup' })).status, 200);
 
-  const missing = await call(pan, { method: 'HEAD', path: '/backup' });
-  assert.equal(missing.status, 200);
+  const invalid = await call(pan, { method: 'PUT', path: '/bad%20name' });
+  assert.equal(invalid.status, 400);
+  assert.match(await invalid.text(), /InvalidBucketName/);
 });
 
 test('不支持的子资源（?acl）返回 501', async () => {

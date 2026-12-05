@@ -16,6 +16,12 @@ const DOWNLOAD_ENDPOINT = 'https://pan.baidu.com/rest/2.0/xpan/file';
 const APP_ID = '250528';
 
 /**
+ * 桶名只做"能安全拼进路径"的校验，别的什么都不限：
+ * 桶就是 appRoot 下的一个目录，建桶 = mkdir，也不需要预先声明。
+ */
+const BUCKET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+
+/**
  * 一个对象可能的下载地址，按优先级排列；第一个就是 read() 用的。
  *
  * 只有两条路：
@@ -50,10 +56,6 @@ function xpanDownloadUrl(item, token) {
   return `${DOWNLOAD_ENDPOINT}?${query}`;
 }
 
-export function downloadUrlOf(item, token) {
-  return downloadVariants(item, token)[0];
-}
-
 /** isolate 级缓存：省掉每个 PUT 都去建目录的子请求。 */
 const knownDirs = new Set();
 
@@ -77,12 +79,8 @@ export function resetDirCache() {
 export function createBackend({ config, client, tokens }) {
   const root = config.appRoot;
 
-  function assertBucket(bucket) {
-    if (!config.buckets.includes(bucket)) throw errors.noSuchBucket(bucket);
-  }
-
   function bucketPath(bucket) {
-    assertBucket(bucket);
+    if (!BUCKET_NAME.test(String(bucket ?? ''))) throw errors.invalidBucketName(bucket);
     return `${root}/${bucket}`;
   }
 
@@ -104,23 +102,52 @@ export function createBackend({ config, client, tokens }) {
   }
 
   return {
+    /** 桶 = appRoot 下的目录：直接列一层目录名，时间取网盘自己的 server_ctime。 */
+    async listBuckets() {
+      try {
+        const data = await client.list({ dir: root, start: 0, limit: 1000 });
+        const items = Array.isArray(data.list) ? data.list : [];
+        return items
+          .filter((item) => item.isdir)
+          .map((item) => ({
+            name: item.server_filename ?? baseName(item.path ?? ''),
+            createdAt: toSeconds(item.server_ctime ?? item.ctime ?? item.server_mtime ?? item.mtime),
+          }))
+          .filter((bucket) => bucket.name)
+          .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      } catch (error) {
+        // appRoot 还没建过（新账号）：就是"一个桶都没有"，不是错误。
+        if (error instanceof PanError && (isNotFoundCode(error.code) || error.code === 400)) return [];
+        throw error;
+      }
+    },
+
     /**
-     * 桶是虚拟的，只要在 BUCKETS 里就算存在 —— 不去网盘探目录。
-     * 少一个子请求，也不会出现"目录还没被上传创建 → 404/500"的错觉。
+     * 桶是目录：查桶就一次 meta。没建过 → 404，正好是 S3 的语义；
+     * 建过的空桶也能 HEAD 到 200。
      */
     async statBucket(bucket) {
-      assertBucket(bucket);
-      return true;
+      return Boolean(await client.meta({ path: bucketPath(bucket) }));
     },
 
     async createBucket(bucket) {
-      assertBucket(bucket);
-      await client.mkdir(bucketPath(bucket));
+      const path = bucketPath(bucket);
+      try {
+        // 常见情况：父目录在，一次 mkdir 就够；桶已存在时上游回 102，client 直接吞掉。
+        await client.mkdir(path);
+      } catch (error) {
+        if (!(error instanceof PanError && isNotFoundCode(error.code))) throw error;
+        // 父目录不存在：按"应用目录 → 根目录 → 桶"补建。`/apps` 一定存在（那是授权根），
+        // 所以最坏也只多 3 跳：失败 1 + 补建 3 = 4，正好卡在子请求上限。
+        for (const level of new Set([`/apps/${config.appName}`, root, path])) {
+          await client.mkdir(level);
+        }
+      }
     },
 
     async removeBucket(bucket) {
-      // 桶是虚拟概念：删桶不动数据，避免误伤备份。
-      assertBucket(bucket);
+      // 只校验名字：删桶不动数据，避免一次误操作把备份清空。
+      bucketPath(bucket);
     },
 
     async stat(bucket, key) {
@@ -141,7 +168,7 @@ export function createBackend({ config, client, tokens }) {
       if (!item || item.isdir) return null;
       const token = (await tokens.ensure()).access_token;
       return {
-        ...downloadUrlOf(item, token),
+        ...downloadVariants(item, token)[0],
         size: Number(item.size) || 0,
         mtime: secondsToMillis(item.server_mtime ?? item.mtime),
       };
@@ -194,9 +221,18 @@ export function createBackend({ config, client, tokens }) {
 
     async list({ bucket, prefix = '', delimiter = '', maxKeys = 1000, token }) {
       const base = bucketPath(bucket);
-      return delimiter
-        ? shallowList({ base, prefix, delimiter, maxKeys, token, client })
-        : recursiveList({ base, prefix, maxKeys, token, client });
+      try {
+        return delimiter
+          ? await shallowList({ base, prefix, delimiter, maxKeys, token, client })
+          : await recursiveList({ base, prefix, maxKeys, token, client });
+      } catch (error) {
+        // 目录不存在：百度对 list 不回 JSON，直接给 HTTP 400；也有场景回 -9。
+        // 都按 S3 语义报 NoSuchBucket，而不是 500。
+        if (error instanceof PanError && (isNotFoundCode(error.code) || error.code === 400)) {
+          throw errors.noSuchBucket(bucket);
+        }
+        throw error;
+      }
     },
   };
 }
@@ -288,6 +324,12 @@ function toObject(key, item) {
     size: Number(item.size) || 0,
     lastModified: secondsToMillis(item.server_mtime ?? item.mtime),
   };
+}
+
+/** 网盘给的是 Unix 秒；缺失或 0 就是真的不知道，不要编一个时间出来。 */
+function toSeconds(value) {
+  const seconds = Number(value);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : null;
 }
 
 function secondsToMillis(value) {

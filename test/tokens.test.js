@@ -95,7 +95,17 @@ test('exchangeCode 写入 access/refresh token', async () => {
   assert.equal((await store.status()).authorized, true);
 });
 
-test('logout 清空 KV', async () => {
+test('code 无效/过期时抛 400，并把百度的 error 码放进 details', async () => {
+  const { config, pan } = setup();
+  const store = new TokenStore({ kv: new FakeKv({ namespace: 'test' }), config, fetchImpl: pan.fetch });
+
+  await assert.rejects(
+    () => store.exchangeCode('expired-code'),
+    (error) => error.status === 400 && error.details.oauthError === 'invalid_grant',
+  );
+});
+
+test('clear 清空 KV', async () => {
   const { kv, config, pan } = setup();
   seedToken(3600);
   const store = new TokenStore({ kv, config, fetchImpl: pan.fetch });

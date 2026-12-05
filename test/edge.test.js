@@ -30,7 +30,7 @@ test('aws-chunked（STREAMING）请求体可落盘', async () => {
   });
 
   assert.equal(response.status, 200);
-  const stored = pan.state.files.get('/apps/abdds/backup/chunked.conf');
+  const stored = pan.state.files.get('/apps/abdds/s3-bdds/backup/chunked.conf');
   assert.equal(stored.size, content.length);
   assert.equal(stored.md5, md5Hex(content));
 });
@@ -45,7 +45,7 @@ test('子请求预算用尽 → 503 SlowDown，重试后成功', async () => {
 
   const second = await put('/backup/budget1/a/b/c.conf', new TextEncoder().encode('x'));
   assert.equal(second.status, 200);
-  assert.ok(pan.state.files.has('/apps/abdds/backup/budget1/a/b/c.conf'));
+  assert.ok(pan.state.files.has('/apps/abdds/s3-bdds/backup/budget1/a/b/c.conf'));
 });
 
 test('目录被外部删掉后，缓存失效并自动重建', async () => {
@@ -53,14 +53,14 @@ test('目录被外部删掉后，缓存失效并自动重建', async () => {
   assert.equal((await put('/backup/gone/a.conf', new TextEncoder().encode('1'))).status, 200);
 
   // 模拟用户在网盘 App 里把目录删了。
-  pan.state.dirs.delete('/apps/abdds/backup/gone');
+  pan.state.dirs.delete('/apps/abdds/s3-bdds/backup/gone');
 
   const first = await put('/backup/gone/b.conf', new TextEncoder().encode('2'));
   assert.equal(first.status, 503);
 
   const second = await put('/backup/gone/b.conf', new TextEncoder().encode('2'));
   assert.equal(second.status, 200);
-  assert.equal(pan.state.dirs.has('/apps/abdds/backup/gone'), true);
+  assert.equal(pan.state.dirs.has('/apps/abdds/s3-bdds/backup/gone'), true);
 });
 
 test('key 里的 %2F 与空格按 S3 语义还原', async () => {
@@ -71,7 +71,7 @@ test('key 里的 %2F 与空格按 S3 语义还原', async () => {
     response = await put('/backup/dir%2Fsub/my%20file.conf', new TextEncoder().encode('v'));
   }
   assert.equal(response.status, 200);
-  assert.ok(pan.state.files.has('/apps/abdds/backup/dir/sub/my file.conf'));
+  assert.ok(pan.state.files.has('/apps/abdds/s3-bdds/backup/dir/sub/my file.conf'));
 });
 
 test('CopyObject 未实现 → 501', async () => {
@@ -88,7 +88,7 @@ test('PUT 与 HEAD 都不返回 ETag（不算 MD5），但大小照样对', asyn
   const response = await put('/backup/noetag.conf', body);
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('etag'), null);
-  assert.equal(pan.state.files.get('/apps/abdds/backup/noetag.conf').size, body.length);
+  assert.equal(pan.state.files.get('/apps/abdds/s3-bdds/backup/noetag.conf').size, body.length);
 
   const head = await handleRequest(
     await signRequest({ method: 'HEAD', path: '/backup/noetag.conf' }),
@@ -103,7 +103,7 @@ test('PUT 空文件也能成功', async () => {
   const pan = setup();
   const response = await put('/backup/empty.conf', new Uint8Array(0));
   assert.equal(response.status, 200);
-  assert.equal(pan.state.files.get('/apps/abdds/backup/empty.conf').size, 0);
+  assert.equal(pan.state.files.get('/apps/abdds/s3-bdds/backup/empty.conf').size, 0);
 });
 
 test('ListObjects v1（不带 list-type）也能用', async () => {
